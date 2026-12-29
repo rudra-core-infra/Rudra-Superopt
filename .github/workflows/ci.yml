@@ -1,0 +1,19 @@
+name: CI (Portable + ASan/UBSan/LSan + Determinism)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compiler Info
+        run: g++ --version && lscpu | grep -E "Model name|Flags" || true
+      - name: Build Portable & Sanitizer Harness (Zero Warnings)
+        run: make clean && make portable && make test
+      - name: Verify SHA-256 Receipts Manifest
+        run: sha256sum -c results/SHA256SUMS.txt
