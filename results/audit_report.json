@@ -1,0 +1,29 @@
+{
+  "engine": "Rudra-Superopt v0.5 (Final Boss: SCEP-Vector x Rudra DRAT/LRAT/MaxSAT x BitStrata-512b-ANN)",
+  "seed": 1558781990,
+  "iterations": 150,
+  "kernels": [
+    {
+      "kernel": "hqc_gf28_mul_const",
+      "sig_1t": "0xf117d8d19833f2ce",
+      "sig_2t": "0xf117d8d19833f2ce",
+      "sig_8t": "0xf117d8d19833f2ce",
+      "match": true
+    },
+    {
+      "kernel": "keccak_chi_row64",
+      "sig_1t": "0xed159201ad8fd76c",
+      "sig_2t": "0xed159201ad8fd76c",
+      "sig_8t": "0xed159201ad8fd76c",
+      "match": true
+    },
+    {
+      "kernel": "bit_permute_butterfly",
+      "sig_1t": "0xe36e1151c0f5ef6b",
+      "sig_2t": "0xe36e1151c0f5ef6b",
+      "sig_8t": "0xe36e1151c0f5ef6b",
+      "match": true
+    }
+  ],
+  "all_deterministic": true
+}

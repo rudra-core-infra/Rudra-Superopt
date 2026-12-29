@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use Rudra-Superopt in research, benchmarking, or compiler engineering, please cite it using the metadata below."
+title: "Rudra-Superopt: Certified Constant-Time SIMD Superoptimizer with SCEP-Vector"
+version: "0.5.0"
+date-released: "2026-12-29"
+license: "AGPL-3.0-only"
+authors:
+  - family-names: "Singh"
+    given-names: "Roshan"
+    alias: "rudra-core-infra"
+keywords:
+  - superoptimization
+  - constant-time cryptography
+  - avx-512
+  - gfni
+  - vpternlogq
+  - vpopcntdq
+  - drat
+  - lrat
+  - maxsat
+  - e-graph
+  - hamming-ann
+  - zen-4

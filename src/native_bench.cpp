@@ -1,0 +1,978 @@
+#include "native_bench.hpp"
+#include "ct_gate.hpp"
+#include "ternlog_synth.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#if defined(__linux__) || defined(__unix__)
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace rudra {
+
+std::vector<std::string> list_vector_benchmarks() {
+    return {
+        "hqc_gf28_vec64_mul",
+        "keccak_chi_vec8",
+        "aes_sbox_gfni_vec64",
+        "hqc_gf28_rs_butterfly64",
+        "qldpc_syndrome_parity_vec64",
+        "ascon_sbox_vec8",
+    };
+}
+
+namespace {
+
+bool is_valid_kernel_id(std::string_view id) noexcept {
+    return id == "hqc_gf28_mul_const" ||
+           id == "keccak_chi_row64" ||
+           id == "bit_permute_butterfly" ||
+           id == "hqc_gf28_vec64_mul" ||
+           id == "keccak_chi_vec8" ||
+           id == "aes_sbox_gfni_vec64" ||
+           id == "hqc_gf28_rs_butterfly64" ||
+           id == "qldpc_syndrome_parity_vec64" ||
+           id == "ascon_sbox_vec8";
+}
+
+constexpr uint64_t build_aes_sbox_matrix_hw() noexcept {
+    // Standard AES FIPS 197 affine matrix for VGF2P8AFFINEINVQB (byte 7-r maps to output bit r).
+    // Row r: y_r = inv_r ^ inv_{r+4} ^ inv_{r+5} ^ inv_{r+6} ^ inv_{r+7} ^ 0x63_r (mod 0x11B in HW).
+    uint64_t mat_be = 0ULL;
+    for (unsigned r = 0U; r < 8U; ++r) {
+        const uint8_t row = static_cast<uint8_t>(
+            (1U << r) | (1U << ((r + 4U) & 7U)) | (1U << ((r + 5U) & 7U)) |
+            (1U << ((r + 6U) & 7U)) | (1U << ((r + 7U) & 7U)));
+        mat_be |= static_cast<uint64_t>(row) << ((7U - r) * 8U);
+    }
+    return mat_be;
+}
+
+constexpr uint64_t kAesSboxMatHw = build_aes_sbox_matrix_hw();
+constexpr uint8_t kHqcC0 = 0x53U;
+constexpr uint8_t kHqcC1 = 0x8FU;
+
+#if defined(__linux__) || defined(__unix__)
+struct ProcOutput {
+    int exit_code = -1;
+    std::string stdout_text;
+};
+
+ProcOutput run_exec_capture(const std::vector<std::string>& args) {
+    ProcOutput out;
+    if (args.empty()) return out;
+
+    int pipe_fd[2] = {-1, -1};
+    if (pipe(pipe_fd) != 0) return out;
+
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(pipe_fd[0]);
+        close(pipe_fd[1]);
+        return out;
+    }
+
+    if (pid == 0) {
+        close(pipe_fd[0]);
+        dup2(pipe_fd[1], STDOUT_FILENO);
+        dup2(pipe_fd[1], STDERR_FILENO);
+        close(pipe_fd[1]);
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1U);
+        for (const std::string& a : args) {
+            argv.push_back(const_cast<char*>(a.c_str()));
+        }
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+
+    close(pipe_fd[1]);
+    char buf[4096];
+    while (true) {
+        const ssize_t n = read(pipe_fd[0], buf, sizeof(buf));
+        if (n > 0) {
+            out.stdout_text.append(buf, static_cast<std::size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    close(pipe_fd[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (WIFEXITED(status)) {
+        out.exit_code = WEXITSTATUS(status);
+    }
+    return out;
+}
+
+struct ObjdumpAudit {
+    bool available = false;
+    int64_t ref_insns = -1;
+    int64_t synth_insns = -1;
+    std::string key_simd_opcode;
+    bool zen4_trap_clean = true;
+};
+
+ObjdumpAudit audit_binary_objdump(const std::string& bin_path) {
+    ObjdumpAudit res;
+    const ProcOutput po = run_exec_capture({"objdump", "-d", "-C", "--no-show-raw-insn", bin_path});
+    if (po.exit_code != 0 || po.stdout_text.empty()) {
+        return res;
+    }
+    res.available = true;
+
+    std::istringstream iss(po.stdout_text);
+    std::string line;
+    enum class Sym { NONE, REF, SYNTH };
+    Sym cur = Sym::NONE;
+    int64_t ref_c = 0;
+    int64_t syn_c = 0;
+
+    bool saw_gfni_inv = false;
+    bool saw_gfni = false;
+    bool saw_ternlog = false;
+    bool saw_vpopcnt = false;
+    bool saw_vpclmul = false;
+
+    while (std::getline(iss, line)) {
+        // Zen-4 forbidden instruction audit across the ENTIRE compiled binary.
+        if (line.find("vpcompressw") != std::string::npos ||
+            line.find("vpcompressd") != std::string::npos) {
+            res.zen4_trap_clean = false;
+        }
+        if (!line.empty() && line.back() == ':' && line.find('<') != std::string::npos) {
+            if (line.find("bench_ref_kernel") != std::string::npos) cur = Sym::REF;
+            else if (line.find("bench_synth_kernel") != std::string::npos) cur = Sym::SYNTH;
+            else cur = Sym::NONE;
+            continue;
+        }
+        if (cur == Sym::NONE) continue;
+        if (line.empty()) {
+            cur = Sym::NONE;
+            continue;
+        }
+        const std::size_t tab_pos = line.find('\t');
+        if (tab_pos == std::string::npos) continue;
+
+        if (cur == Sym::REF) {
+            ++ref_c;
+        } else if (cur == Sym::SYNTH) {
+            ++syn_c;
+            std::string insn_part = line.substr(tab_pos + 1U);
+            if (insn_part.find("vgf2p8affineinvqb") != std::string::npos) saw_gfni_inv = true;
+            if (insn_part.find("vgf2p8affineqb") != std::string::npos) saw_gfni = true;
+            if (insn_part.find("vpternlogq") != std::string::npos) saw_ternlog = true;
+            if (insn_part.find("vpopcntq") != std::string::npos) saw_vpopcnt = true;
+            if (insn_part.find("vpclmulqdq") != std::string::npos) saw_vpclmul = true;
+        }
+    }
+
+    res.ref_insns = ref_c > 0 ? ref_c : -1;
+    res.synth_insns = syn_c > 0 ? syn_c : -1;
+
+    std::vector<std::string> ops;
+    if (saw_gfni_inv) ops.push_back("vgf2p8affineinvqb");
+    if (saw_gfni) ops.push_back("vgf2p8affineqb");
+    if (saw_ternlog) ops.push_back("vpternlogq");
+    if (saw_vpopcnt) ops.push_back("vpopcntq");
+    if (saw_vpclmul) ops.push_back("vpclmulqdq");
+    if (ops.empty()) {
+        res.key_simd_opcode = "scalar/bmi";
+    } else {
+        std::ostringstream oss;
+        for (std::size_t i = 0; i < ops.size(); ++i) {
+            if (i > 0) oss << "+";
+            oss << ops[i];
+        }
+        res.key_simd_opcode = oss.str();
+    }
+    return res;
+}
+#endif
+
+void fill_kernel_meta(NativeBenchReport& rep, uint8_t chi_imm8_auto, uint8_t xor3_imm8_auto) {
+    if (rep.kernel == "hqc_gf28_mul_const") {
+        rep.domain = "Post-Quantum Cryptography (HQC)";
+        rep.description = "Constant-time GF(2^8) mul by 0x53 mod 0x11D lowered to GFNI.";
+        rep.proof_method = "exhaustive-256";
+    } else if (rep.kernel == "keccak_chi_row64") {
+        rep.domain = "Symmetric Cryptography / SHA-3";
+        rep.description = "64-bit Keccak chi row step with auto-discovered VPTERNLOGQ.";
+        rep.proof_method = "dpll-tseitin-miter";
+        rep.synthesized_imm8 = format_imm8_hex(chi_imm8_auto);
+    } else if (rep.kernel == "bit_permute_butterfly") {
+        rep.domain = "Coding Theory / qLDPC";
+        rep.description = "64-bit branchless butterfly permutation with dead-rotate elimination.";
+        rep.proof_method = "dpll-tseitin-miter";
+    } else if (rep.kernel == "hqc_gf28_vec64_mul") {
+        rep.domain = "Post-Quantum Cryptography (HQC)";
+        rep.description = "64-byte GF(2^8) multiply by 0x53 mod 0x11D using AVX-512 + GFNI.";
+        rep.proof_method = "exhaustive-256x64";
+    } else if (rep.kernel == "keccak_chi_vec8") {
+        rep.domain = "Symmetric Cryptography / SHA-3";
+        rep.description = "8-parallel 64-bit Keccak chi rows (5x512b ZMM) via VPTERNLOGQ.";
+        rep.proof_method = "dpll-tseitin-ternlog+512x";
+        rep.synthesized_imm8 = format_imm8_hex(chi_imm8_auto);
+    } else if (rep.kernel == "aes_sbox_gfni_vec64") {
+        rep.domain = "Symmetric Cryptography / AES";
+        rep.description = "64-byte NIST FIPS 197 AES SubBytes S-box in 1 hardware GFNI instruction.";
+        rep.proof_method = "exhaustive-256x64-fips197";
+    } else if (rep.kernel == "hqc_gf28_rs_butterfly64") {
+        rep.domain = "Post-Quantum Cryptography (HQC RS)";
+        rep.description = "64-byte HQC RS butterfly: acc ^= gf28(x,0x53) ^ gf28(y,0x8F) (GFNI+VPTERNLOGQ).";
+        rep.proof_method = "dpll-ternlog+256x64";
+        rep.synthesized_imm8 = format_imm8_hex(xor3_imm8_auto);
+    } else if (rep.kernel == "qldpc_syndrome_parity_vec64") {
+        rep.domain = "Quantum Error Correction / qLDPC";
+        rep.description = "64-byte parity-check syndrome step via AVX-512 VPOPCNTDQ + masked fold.";
+        rep.proof_method = "differential-512x";
+    } else if (rep.kernel == "ascon_sbox_vec8") {
+        rep.domain = "NIST LWC / Ascon AEAD & Hash";
+        rep.description = "8-parallel 64-bit Ascon 5-bit S-box (5x512b ZMM) via VPTERNLOGQ 0xD2.";
+        rep.proof_method = "cdcl-drat-lrat-miter+512x";
+        rep.synthesized_imm8 = format_imm8_hex(chi_imm8_auto);
+    }
+}
+
+} // namespace
+
+std::string emit_vector_kernel_header(
+    std::string_view kernel_id,
+    uint8_t chi_imm8_auto,
+    uint8_t xor3_imm8_auto) {
+    const uint64_t m0_le = build_gf28_mul_matrix(kHqcC0);
+    const uint64_t m0_hw = pack_gfni_matrix_hw(m0_le);
+    const uint64_t m1_le = build_gf28_mul_matrix(kHqcC1);
+    const uint64_t m1_hw = pack_gfni_matrix_hw(m1_le);
+    const std::string chi_hx = format_imm8_hex(chi_imm8_auto);
+    const std::string xor3_hx = format_imm8_hex(xor3_imm8_auto);
+
+    std::ostringstream oss;
+    oss << "// Auto-generated by Rudra-Superopt v0.4 (Certified DRAT/LRAT + MaxSAT + SCEP-Vector Titan)\n";
+    oss << "// Kernel: " << kernel_id << "\n";
+    oss << "// Runtime-dispatched fast path (__builtin_cpu_supports) + portable CT scalar fallback.\n";
+    oss << "// Zero branches on secrets, zero secret-indexed loads, zero Zen-4 vpcompressw/d mem stores.\n";
+    oss << "#pragma once\n";
+    oss << "#include <array>\n";
+    oss << "#include <cstdint>\n";
+    oss << "#if defined(__x86_64__) || defined(_M_X64)\n";
+    oss << "#include <immintrin.h>\n";
+    oss << "#endif\n\n";
+    oss << "namespace rudra_synth {\n\n";
+
+    // Helper: portable CT GF(2^8) mul mod 0x11D.
+    if (kernel_id == "hqc_gf28_vec64_mul" || kernel_id == "hqc_gf28_rs_butterfly64") {
+        oss << "inline uint8_t gf28_mul_11d_ct(uint8_t a, uint8_t b) noexcept {\n";
+        oss << "    uint8_t res = 0U;\n";
+        oss << "    for (int i = 0; i < 8; ++i) {\n";
+        oss << "        const uint8_t m = static_cast<uint8_t>(-static_cast<int8_t>(b & 1U));\n";
+        oss << "        res ^= static_cast<uint8_t>(a & m);\n";
+        oss << "        const uint8_t hi = static_cast<uint8_t>(-static_cast<int8_t>((a >> 7U) & 1U));\n";
+        oss << "        a = static_cast<uint8_t>((a << 1U) ^ (hi & 0x1DU));\n";
+        oss << "        b = static_cast<uint8_t>(b >> 1U);\n";
+        oss << "    }\n";
+        oss << "    return res;\n";
+        oss << "}\n\n";
+    }
+
+    if (kernel_id == "hqc_gf28_vec64_mul") {
+        oss << "static constexpr uint64_t kHqcMul53MatHw = 0x" << std::hex << m0_hw << "ULL;\n" << std::dec;
+        oss << "inline void rudra_hqc_gf28_vec64_mul_scalar(const uint8_t* in, uint8_t* out) noexcept {\n";
+        oss << "    for (int i = 0; i < 64; ++i) out[i] = gf28_mul_11d_ct(in[i], 0x53U);\n";
+        oss << "}\n";
+        oss << "#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "__attribute__((target(\"avx512f,gfni\")))\n";
+        oss << "inline void rudra_hqc_gf28_vec64_mul_avx512(const uint8_t* in, uint8_t* out) noexcept {\n";
+        oss << "    const __m512i vx = _mm512_loadu_si512(reinterpret_cast<const void*>(in));\n";
+        oss << "    const __m512i vm = _mm512_set1_epi64(static_cast<long long>(kHqcMul53MatHw));\n";
+        oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out), _mm512_gf2p8affine_epi64_epi8(vx, vm, 0));\n";
+        oss << "}\n#endif\n";
+        oss << "inline void rudra_hqc_gf28_vec64_mul(const uint8_t* in, uint8_t* out) noexcept {\n";
+        oss << "#if defined(__AVX512F__) && defined(__GFNI__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    rudra_hqc_gf28_vec64_mul_avx512(in, out);\n";
+        oss << "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    static const bool ok = __builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"gfni\");\n";
+        oss << "    if (ok) rudra_hqc_gf28_vec64_mul_avx512(in, out); else rudra_hqc_gf28_vec64_mul_scalar(in, out);\n";
+        oss << "#else\n    rudra_hqc_gf28_vec64_mul_scalar(in, out);\n#endif\n}\n";
+    } else if (kernel_id == "keccak_chi_vec8") {
+        oss << "// Auto-discovered VPTERNLOGQ imm8 = " << chi_hx << " (a ^ ((~b) & c)), SAT UNSAT proven.\n";
+        oss << "inline void rudra_keccak_chi_vec8_scalar(const uint64_t* a, uint64_t* out) noexcept {\n";
+        oss << "    for (int lane = 0; lane < 8; ++lane) {\n";
+        oss << "        const uint64_t* r = a + lane;\n";
+        oss << "        for (int i = 0; i < 5; ++i)\n";
+        oss << "            out[i * 8 + lane] = r[i * 8] ^ ((~r[((i + 1) % 5) * 8]) & r[((i + 2) % 5) * 8]);\n";
+        oss << "    }\n}\n";
+        oss << "#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "__attribute__((target(\"avx512f\")))\n";
+        oss << "inline void rudra_keccak_chi_vec8_avx512(const uint64_t* a, uint64_t* out) noexcept {\n";
+        oss << "    const __m512i a0 = _mm512_loadu_si512(reinterpret_cast<const void*>(a + 0));\n";
+        oss << "    const __m512i a1 = _mm512_loadu_si512(reinterpret_cast<const void*>(a + 8));\n";
+        oss << "    const __m512i a2 = _mm512_loadu_si512(reinterpret_cast<const void*>(a + 16));\n";
+        oss << "    const __m512i a3 = _mm512_loadu_si512(reinterpret_cast<const void*>(a + 24));\n";
+        oss << "    const __m512i a4 = _mm512_loadu_si512(reinterpret_cast<const void*>(a + 32));\n";
+        oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 0),  _mm512_ternarylogic_epi64(a0, a1, a2, " << chi_hx << "));\n";
+        oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 8),  _mm512_ternarylogic_epi64(a1, a2, a3, " << chi_hx << "));\n";
+        oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 16), _mm512_ternarylogic_epi64(a2, a3, a4, " << chi_hx << "));\n";
+        oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 24), _mm512_ternarylogic_epi64(a3, a4, a0, " << chi_hx << "));\n";
+        oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 32), _mm512_ternarylogic_epi64(a4, a0, a1, " << chi_hx << "));\n";
+        oss << "}\n#endif\n";
+        oss << "inline void rudra_keccak_chi_vec8(const uint64_t* a, uint64_t* out) noexcept {\n";
+        oss << "#if defined(__AVX512F__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    rudra_keccak_chi_vec8_avx512(a, out);\n";
+        oss << "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    static const bool ok = __builtin_cpu_supports(\"avx512f\");\n";
+        oss << "    if (ok) rudra_keccak_chi_vec8_avx512(a, out); else rudra_keccak_chi_vec8_scalar(a, out);\n";
+        oss << "#else\n    rudra_keccak_chi_vec8_scalar(a, out);\n#endif\n}\n";
+    } else if (kernel_id == "aes_sbox_gfni_vec64") {
+        oss << "static constexpr uint64_t kAesSboxMatHw = 0x" << std::hex << kAesSboxMatHw << "ULL;\n" << std::dec;
+        oss << "inline uint8_t aes_gf_mul_11b_ct(uint8_t a, uint8_t b) noexcept {\n";
+        oss << "    uint8_t r = 0U;\n";
+        oss << "    for (int i = 0; i < 8; ++i) {\n";
+        oss << "        const uint8_t m = static_cast<uint8_t>(-static_cast<int8_t>(b & 1U));\n";
+        oss << "        r ^= static_cast<uint8_t>(a & m);\n";
+        oss << "        const uint8_t hi = static_cast<uint8_t>(-static_cast<int8_t>((a >> 7U) & 1U));\n";
+        oss << "        a = static_cast<uint8_t>((a << 1U) ^ (hi & 0x1BU));\n";
+        oss << "        b = static_cast<uint8_t>(b >> 1U);\n";
+        oss << "    }\n    return r;\n}\n";
+        oss << "inline uint8_t aes_sbox_byte_ct(uint8_t x) noexcept {\n";
+        oss << "    uint8_t inv = 1U, base = x;\n";
+        oss << "    int e = 254;\n";
+        oss << "    for (int i = 0; i < 8; ++i) {\n";
+        oss << "        const uint8_t take = static_cast<uint8_t>(-static_cast<int8_t>(e & 1));\n";
+        oss << "        const uint8_t prod = aes_gf_mul_11b_ct(inv, base);\n";
+        oss << "        inv = static_cast<uint8_t>((prod & take) | (inv & static_cast<uint8_t>(~take)));\n";
+        oss << "        base = aes_gf_mul_11b_ct(base, base);\n";
+        oss << "        e >>= 1;\n";
+        oss << "    }\n";
+        oss << "    const uint8_t nz = static_cast<uint8_t>(-static_cast<int8_t>(x != 0U));\n";
+        oss << "    inv &= nz;\n";
+        oss << "    auto rl = [](uint8_t v, unsigned s) noexcept { return static_cast<uint8_t>((v << s) | (v >> (8U - s))); };\n";
+        oss << "    return static_cast<uint8_t>(inv ^ rl(inv, 1) ^ rl(inv, 2) ^ rl(inv, 3) ^ rl(inv, 4) ^ 0x63U);\n";
+        oss << "}\n";
+        oss << "inline void rudra_aes_sbox_gfni_vec64_scalar(const uint8_t* in, uint8_t* out) noexcept {\n";
+        oss << "    for (int i = 0; i < 64; ++i) out[i] = aes_sbox_byte_ct(in[i]);\n";
+        oss << "}\n";
+        oss << "#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "__attribute__((target(\"avx512f,gfni\")))\n";
+        oss << "inline void rudra_aes_sbox_gfni_vec64_avx512(const uint8_t* in, uint8_t* out) noexcept {\n";
+        oss << "    const __m512i vx = _mm512_loadu_si512(reinterpret_cast<const void*>(in));\n";
+        oss << "    const __m512i vm = _mm512_set1_epi64(static_cast<long long>(kAesSboxMatHw));\n";
+        oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out), _mm512_gf2p8affineinv_epi64_epi8(vx, vm, 0x63));\n";
+        oss << "}\n#endif\n";
+        oss << "inline void rudra_aes_sbox_gfni_vec64(const uint8_t* in, uint8_t* out) noexcept {\n";
+        oss << "#if defined(__AVX512F__) && defined(__GFNI__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    rudra_aes_sbox_gfni_vec64_avx512(in, out);\n";
+        oss << "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    static const bool ok = __builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"gfni\");\n";
+        oss << "    if (ok) rudra_aes_sbox_gfni_vec64_avx512(in, out); else rudra_aes_sbox_gfni_vec64_scalar(in, out);\n";
+        oss << "#else\n    rudra_aes_sbox_gfni_vec64_scalar(in, out);\n#endif\n}\n";
+    } else if (kernel_id == "hqc_gf28_rs_butterfly64") {
+        oss << "// Combines GFNI (vgf2p8affineqb) + auto-synthesized VPTERNLOGQ imm8 = " << xor3_hx << " (acc ^ p0 ^ p1).\n";
+        oss << "static constexpr uint64_t kHqcC0MatHw = 0x" << std::hex << m0_hw << "ULL;\n";
+        oss << "static constexpr uint64_t kHqcC1MatHw = 0x" << std::hex << m1_hw << "ULL;\n" << std::dec;
+        oss << "inline void rudra_hqc_gf28_rs_butterfly64_scalar(const uint8_t* x, const uint8_t* y, uint8_t* acc) noexcept {\n";
+        oss << "    for (int i = 0; i < 64; ++i)\n";
+        oss << "        acc[i] = static_cast<uint8_t>(acc[i] ^ gf28_mul_11d_ct(x[i], 0x53U) ^ gf28_mul_11d_ct(y[i], 0x8FU));\n";
+        oss << "}\n";
+        oss << "#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "__attribute__((target(\"avx512f,gfni\")))\n";
+        oss << "inline void rudra_hqc_gf28_rs_butterfly64_avx512(const uint8_t* x, const uint8_t* y, uint8_t* acc) noexcept {\n";
+        oss << "    const __m512i vx = _mm512_loadu_si512(reinterpret_cast<const void*>(x));\n";
+        oss << "    const __m512i vy = _mm512_loadu_si512(reinterpret_cast<const void*>(y));\n";
+        oss << "    const __m512i va = _mm512_loadu_si512(reinterpret_cast<const void*>(acc));\n";
+        oss << "    const __m512i p0 = _mm512_gf2p8affine_epi64_epi8(vx, _mm512_set1_epi64(static_cast<long long>(kHqcC0MatHw)), 0);\n";
+        oss << "    const __m512i p1 = _mm512_gf2p8affine_epi64_epi8(vy, _mm512_set1_epi64(static_cast<long long>(kHqcC1MatHw)), 0);\n";
+        oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(acc), _mm512_ternarylogic_epi64(va, p0, p1, " << xor3_hx << "));\n";
+        oss << "}\n#endif\n";
+        oss << "inline void rudra_hqc_gf28_rs_butterfly64(const uint8_t* x, const uint8_t* y, uint8_t* acc) noexcept {\n";
+        oss << "#if defined(__AVX512F__) && defined(__GFNI__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    rudra_hqc_gf28_rs_butterfly64_avx512(x, y, acc);\n";
+        oss << "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    static const bool ok = __builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"gfni\");\n";
+        oss << "    if (ok) rudra_hqc_gf28_rs_butterfly64_avx512(x, y, acc); else rudra_hqc_gf28_rs_butterfly64_scalar(x, y, acc);\n";
+        oss << "#else\n    rudra_hqc_gf28_rs_butterfly64_scalar(x, y, acc);\n#endif\n}\n";
+    } else if (kernel_id == "qldpc_syndrome_parity_vec64") {
+        oss << "inline uint8_t rudra_qldpc_syndrome_parity_vec64_scalar(const uint64_t* row, const uint64_t* err) noexcept {\n";
+        oss << "    uint8_t out = 0U;\n";
+        oss << "    for (int i = 0; i < 8; ++i) {\n";
+        oss << "        uint64_t v = row[i] & err[i];\n";
+        oss << "        uint32_t c = 0U;\n";
+        oss << "        for (int b = 0; b < 64; ++b) { c += static_cast<uint32_t>(v & 1ULL); v >>= 1U; }\n";
+        oss << "        out |= static_cast<uint8_t>((c & 1U) << i);\n";
+        oss << "    }\n    return out;\n}\n";
+        oss << "#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "__attribute__((target(\"avx512f,avx512vpopcntdq\")))\n";
+        oss << "inline uint8_t rudra_qldpc_syndrome_parity_vec64_avx512(const uint64_t* row, const uint64_t* err) noexcept {\n";
+        oss << "    const __m512i vr = _mm512_loadu_si512(reinterpret_cast<const void*>(row));\n";
+        oss << "    const __m512i ve = _mm512_loadu_si512(reinterpret_cast<const void*>(err));\n";
+        oss << "    const __m512i vp = _mm512_popcnt_epi64(_mm512_and_si512(vr, ve));\n";
+        oss << "    const __mmask8 parity_mask = _mm512_test_epi64_mask(vp, _mm512_set1_epi64(1LL));\n";
+        oss << "    return static_cast<uint8_t>(parity_mask);\n";
+        oss << "}\n#endif\n";
+        oss << "inline uint8_t rudra_qldpc_syndrome_parity_vec64(const uint64_t* row, const uint64_t* err) noexcept {\n";
+        oss << "#if defined(__AVX512F__) && defined(__AVX512VPOPCNTDQ__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    return rudra_qldpc_syndrome_parity_vec64_avx512(row, err);\n";
+        oss << "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    static const bool ok = __builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"avx512vpopcntdq\");\n";
+        oss << "    return ok ? rudra_qldpc_syndrome_parity_vec64_avx512(row, err) : rudra_qldpc_syndrome_parity_vec64_scalar(row, err);\n";
+        oss << "#else\n    return rudra_qldpc_syndrome_parity_vec64_scalar(row, err);\n#endif\n}\n";
+    } else if (kernel_id == "ascon_sbox_vec8") {
+        oss << "// NIST LWC Ascon 5-bit S-box (8-parallel 64-bit lanes in 5x512b ZMM registers).\n";
+        oss << "// Auto-discovered VPTERNLOGQ imm8 = " << chi_hx << " (x_i ^= (~x_{i+1}) & x_{i+2}), DRAT+LRAT proven.\n";
+        oss << "inline void rudra_ascon_sbox_vec8_scalar(const uint64_t* in, uint64_t* out) noexcept {\n";
+        oss << "    for (int lane = 0; lane < 8; ++lane) {\n";
+        oss << "        uint64_t x0 = in[0 * 8 + lane];\n";
+        oss << "        uint64_t x1 = in[1 * 8 + lane];\n";
+        oss << "        uint64_t x2 = in[2 * 8 + lane];\n";
+        oss << "        uint64_t x3 = in[3 * 8 + lane];\n";
+        oss << "        uint64_t x4 = in[4 * 8 + lane];\n";
+        oss << "        x0 ^= x4; x4 ^= x3; x2 ^= x1;\n";
+        oss << "        const uint64_t t0 = (~x0) & x1;\n";
+        oss << "        const uint64_t t1 = (~x1) & x2;\n";
+        oss << "        const uint64_t t2 = (~x2) & x3;\n";
+        oss << "        const uint64_t t3 = (~x3) & x4;\n";
+        oss << "        const uint64_t t4 = (~x4) & x0;\n";
+        oss << "        x0 ^= t1; x1 ^= t2; x2 ^= t3; x3 ^= t4; x4 ^= t0;\n";
+        oss << "        x1 ^= x0; x0 ^= x4; x3 ^= x2; x2 = ~x2;\n";
+        oss << "        out[0 * 8 + lane] = x0;\n";
+        oss << "        out[1 * 8 + lane] = x1;\n";
+        oss << "        out[2 * 8 + lane] = x2;\n";
+        oss << "        out[3 * 8 + lane] = x3;\n";
+        oss << "        out[4 * 8 + lane] = x4;\n";
+        oss << "    }\n}\n";
+        oss << "#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "__attribute__((target(\"avx512f\")))\n";
+        oss << "inline void rudra_ascon_sbox_vec8_avx512(const uint64_t* in, uint64_t* out) noexcept {\n";
+        oss << "    __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const void*>(in + 0));\n";
+        oss << "    __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const void*>(in + 8));\n";
+        oss << "    __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const void*>(in + 16));\n";
+        oss << "    __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const void*>(in + 24));\n";
+        oss << "    __m512i x4 = _mm512_loadu_si512(reinterpret_cast<const void*>(in + 32));\n";
+        oss << "    x0 = _mm512_xor_si512(x0, x4);\n";
+        oss << "    x4 = _mm512_xor_si512(x4, x3);\n";
+        oss << "    x2 = _mm512_xor_si512(x2, x1);\n";
+        oss << "    const __m512i y0 = _mm512_ternarylogic_epi64(x0, x1, x2, " << chi_hx << ");\n";
+        oss << "    const __m512i y1 = _mm512_ternarylogic_epi64(x1, x2, x3, " << chi_hx << ");\n";
+        oss << "    const __m512i y2 = _mm512_ternarylogic_epi64(x2, x3, x4, " << chi_hx << ");\n";
+        oss << "    const __m512i y3 = _mm512_ternarylogic_epi64(x3, x4, x0, " << chi_hx << ");\n";
+        oss << "    const __m512i y4 = _mm512_ternarylogic_epi64(x4, x0, x1, " << chi_hx << ");\n";
+        oss << "    const __m512i z1 = _mm512_xor_si512(y1, y0);\n";
+        oss << "    const __m512i z0 = _mm512_xor_si512(y0, y4);\n";
+        oss << "    const __m512i z3 = _mm512_xor_si512(y3, y2);\n";
+        oss << "    const __m512i z2 = _mm512_ternarylogic_epi64(y2, y2, y2, 0x55);\n";
+        oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 0),  z0);\n";
+        oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 8),  z1);\n";
+        oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 16), z2);\n";
+        oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 24), z3);\n";
+        oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 32), y4);\n";
+        oss << "}\n#endif\n";
+        oss << "inline void rudra_ascon_sbox_vec8(const uint64_t* in, uint64_t* out) noexcept {\n";
+        oss << "#if defined(__AVX512F__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    rudra_ascon_sbox_vec8_avx512(in, out);\n";
+        oss << "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    static const bool ok = __builtin_cpu_supports(\"avx512f\");\n";
+        oss << "    if (ok) rudra_ascon_sbox_vec8_avx512(in, out); else rudra_ascon_sbox_vec8_scalar(in, out);\n";
+        oss << "#else\n    rudra_ascon_sbox_vec8_scalar(in, out);\n#endif\n}\n";
+    }
+
+    oss << "\n} // namespace rudra_synth\n";
+    return oss.str();
+}
+
+namespace {
+
+std::string build_native_bench_source(
+    std::string_view kernel_id,
+    const std::string& synth_header_abs,
+    const CpuCapabilities& caps,
+    int pin_core) {
+    std::ostringstream oss;
+    oss << "#include <algorithm>\n";
+    oss << "#include <array>\n";
+    oss << "#include <chrono>\n";
+    oss << "#include <cstdint>\n";
+    oss << "#include <cstdio>\n";
+    oss << "#include <vector>\n";
+    oss << "#if defined(__linux__)\n#include <pthread.h>\n#include <sched.h>\n#endif\n";
+    oss << "#if defined(__x86_64__) || defined(_M_X64)\n#include <immintrin.h>\n#endif\n";
+    if (!synth_header_abs.empty()) {
+        oss << "#include \"" << synth_header_abs << "\"\n";
+    }
+    oss << "\nstatic inline uint64_t bench_timer(bool use_rdtscp) noexcept {\n";
+    oss << "#if defined(__x86_64__) || defined(_M_X64)\n";
+    oss << "    if (use_rdtscp) {\n";
+    oss << "        unsigned lo = 0, hi = 0, aux = 0;\n";
+    oss << "        asm volatile(\"lfence\\n\\trdtscp\\n\\tlfence\" : \"=a\"(lo), \"=d\"(hi), \"=c\"(aux) : : \"memory\");\n";
+    oss << "        return (static_cast<uint64_t>(hi) << 32U) | static_cast<uint64_t>(lo);\n";
+    oss << "    }\n#else\n    (void)use_rdtscp;\n#endif\n";
+    oss << "    const auto now = std::chrono::steady_clock::now().time_since_epoch();\n";
+    oss << "    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());\n}\n";
+    oss << "static inline void dno(uint64_t v) noexcept { asm volatile(\"\" : : \"r,m\"(v) : \"memory\"); }\n";
+    oss << "static inline uint64_t clobber(uint64_t v) noexcept { asm volatile(\"\" : \"+r\"(v) : : \"memory\"); return v; }\n";
+    oss << "static inline uint8_t ref_gf28_mul_byte(uint8_t a, uint8_t b) noexcept {\n";
+    oss << "    uint8_t res = 0U;\n";
+    oss << "    for (int i = 0; i < 8; ++i) {\n";
+    oss << "        const uint8_t m = static_cast<uint8_t>(-static_cast<int8_t>(b & 1U));\n";
+    oss << "        res ^= static_cast<uint8_t>(a & m);\n";
+    oss << "        const uint8_t hi = static_cast<uint8_t>(-static_cast<int8_t>((a >> 7U) & 1U));\n";
+    oss << "        a = static_cast<uint8_t>((a << 1U) ^ (hi & 0x1DU));\n";
+    oss << "        b = static_cast<uint8_t>(b >> 1U);\n";
+    oss << "    }\n    return res;\n}\n";
+    oss << "static inline uint8_t ref_aes_sbox_ct(uint8_t x) noexcept {\n";
+    oss << "    auto mul11b = [](uint8_t a, uint8_t b) noexcept {\n";
+    oss << "        uint8_t r = 0U;\n";
+    oss << "        for (int i = 0; i < 8; ++i) {\n";
+    oss << "            const uint8_t m = static_cast<uint8_t>(-static_cast<int8_t>(b & 1U));\n";
+    oss << "            r ^= static_cast<uint8_t>(a & m);\n";
+    oss << "            const uint8_t hi = static_cast<uint8_t>(-static_cast<int8_t>((a >> 7U) & 1U));\n";
+    oss << "            a = static_cast<uint8_t>((a << 1U) ^ (hi & 0x1BU));\n";
+    oss << "            b = static_cast<uint8_t>(b >> 1U);\n";
+    oss << "        }\n        return r;\n    };\n";
+    oss << "    uint8_t inv = 1U, base = x;\n    int e = 254;\n";
+    oss << "    for (int i = 0; i < 8; ++i) {\n";
+    oss << "        const uint8_t take = static_cast<uint8_t>(-static_cast<int8_t>(e & 1));\n";
+    oss << "        const uint8_t prod = mul11b(inv, base);\n";
+    oss << "        inv = static_cast<uint8_t>((prod & take) | (inv & static_cast<uint8_t>(~take)));\n";
+    oss << "        base = mul11b(base, base);\n        e >>= 1;\n    }\n";
+    oss << "    inv &= static_cast<uint8_t>(-static_cast<int8_t>(x != 0U));\n";
+    oss << "    auto rl = [](uint8_t v, unsigned s) noexcept { return static_cast<uint8_t>((v << s) | (v >> (8U - s))); };\n";
+    oss << "    return static_cast<uint8_t>(inv ^ rl(inv, 1) ^ rl(inv, 2) ^ rl(inv, 3) ^ rl(inv, 4) ^ 0x63U);\n}\n\n";
+
+    if (kernel_id == "hqc_gf28_mul_const") {
+        oss << "__attribute__((noinline)) extern \"C\" uint64_t bench_ref_kernel(uint64_t x) noexcept {\n";
+        oss << "    return static_cast<uint64_t>(ref_gf28_mul_byte(static_cast<uint8_t>(x & 0xFFU), 0x53U));\n}\n";
+        oss << "__attribute__((noinline)) extern \"C\" uint64_t bench_synth_kernel(uint64_t x) noexcept {\n";
+        oss << "    return rudra_synth::rudra_hqc_gf28_mul_const({x})[0];\n}\n";
+    } else if (kernel_id == "keccak_chi_row64") {
+        oss << "__attribute__((noinline)) extern \"C\" uint64_t bench_ref_kernel(uint64_t seed) noexcept {\n";
+        oss << "    uint64_t a[5] = {seed, seed ^ 0x1111111111111111ULL, seed + 0x2222222222222222ULL, seed ^ 0x3333333333333333ULL, seed + 0x4444444444444444ULL};\n";
+        oss << "    uint64_t o[5];\n";
+        oss << "    for (int i = 0; i < 5; ++i) o[i] = a[i] ^ ((~a[(i + 1) % 5]) & a[(i + 2) % 5]);\n";
+        oss << "    return o[0] ^ o[1] ^ o[2] ^ o[3] ^ o[4];\n}\n";
+        oss << "__attribute__((noinline)) extern \"C\" uint64_t bench_synth_kernel(uint64_t seed) noexcept {\n";
+        oss << "    const std::array<uint64_t, 5> in = {seed, seed ^ 0x1111111111111111ULL, seed + 0x2222222222222222ULL, seed ^ 0x3333333333333333ULL, seed + 0x4444444444444444ULL};\n";
+        oss << "    const auto o = rudra_synth::rudra_keccak_chi_row64(in);\n";
+        oss << "    return o[0] ^ o[1] ^ o[2] ^ o[3] ^ o[4];\n}\n";
+    } else if (kernel_id == "bit_permute_butterfly") {
+        oss << "__attribute__((noinline)) extern \"C\" uint64_t bench_ref_kernel(uint64_t x) noexcept {\n";
+        oss << "    uint64_t t = ((x ^ (x >> 8U)) & 0x00FF00FF00FF00FFULL); x ^= t ^ (t << 8U);\n";
+        oss << "    t = ((x ^ (x >> 4U)) & 0x0F0F0F0F0F0F0F0FULL); x ^= t ^ (t << 4U);\n";
+        oss << "    t = ((x ^ (x >> 2U)) & 0x3333333333333333ULL); x ^= t ^ (t << 2U);\n";
+        oss << "    x ^= (x >> 32U); x ^= (x >> 16U); return x;\n}\n";
+        oss << "__attribute__((noinline)) extern \"C\" uint64_t bench_synth_kernel(uint64_t x) noexcept {\n";
+        oss << "    return rudra_synth::rudra_bit_permute_butterfly({x})[0];\n}\n";
+    } else if (kernel_id == "hqc_gf28_vec64_mul") {
+        oss << "__attribute__((noinline)) extern \"C\" void bench_ref_kernel(const uint8_t* in, uint8_t* out) noexcept {\n";
+        oss << "    for (int i = 0; i < 64; ++i) out[i] = ref_gf28_mul_byte(in[i], 0x53U);\n}\n";
+        oss << "__attribute__((noinline)) extern \"C\" void bench_synth_kernel(const uint8_t* in, uint8_t* out) noexcept {\n";
+        oss << "    rudra_synth::rudra_hqc_gf28_vec64_mul(in, out);\n}\n";
+    } else if (kernel_id == "keccak_chi_vec8") {
+        oss << "__attribute__((noinline)) extern \"C\" void bench_ref_kernel(const uint64_t* a, uint64_t* out) noexcept {\n";
+        oss << "    for (int lane = 0; lane < 8; ++lane) {\n";
+        oss << "        for (int i = 0; i < 5; ++i)\n";
+        oss << "            out[i * 8 + lane] = a[i * 8 + lane] ^ ((~a[((i + 1) % 5) * 8 + lane]) & a[((i + 2) % 5) * 8 + lane]);\n";
+        oss << "    }\n}\n";
+        oss << "__attribute__((noinline)) extern \"C\" void bench_synth_kernel(const uint64_t* a, uint64_t* out) noexcept {\n";
+        oss << "    rudra_synth::rudra_keccak_chi_vec8(a, out);\n}\n";
+    } else if (kernel_id == "aes_sbox_gfni_vec64") {
+        oss << "__attribute__((noinline)) extern \"C\" void bench_ref_kernel(const uint8_t* in, uint8_t* out) noexcept {\n";
+        oss << "    for (int i = 0; i < 64; ++i) out[i] = ref_aes_sbox_ct(in[i]);\n}\n";
+        oss << "__attribute__((noinline)) extern \"C\" void bench_synth_kernel(const uint8_t* in, uint8_t* out) noexcept {\n";
+        oss << "    rudra_synth::rudra_aes_sbox_gfni_vec64(in, out);\n}\n";
+    } else if (kernel_id == "hqc_gf28_rs_butterfly64") {
+        oss << "__attribute__((noinline)) extern \"C\" void bench_ref_kernel(const uint8_t* x, const uint8_t* y, uint8_t* acc) noexcept {\n";
+        oss << "    for (int i = 0; i < 64; ++i)\n";
+        oss << "        acc[i] = static_cast<uint8_t>(acc[i] ^ ref_gf28_mul_byte(x[i], 0x53U) ^ ref_gf28_mul_byte(y[i], 0x8FU));\n}\n";
+        oss << "__attribute__((noinline)) extern \"C\" void bench_synth_kernel(const uint8_t* x, const uint8_t* y, uint8_t* acc) noexcept {\n";
+        oss << "    rudra_synth::rudra_hqc_gf28_rs_butterfly64(x, y, acc);\n}\n";
+    } else if (kernel_id == "qldpc_syndrome_parity_vec64") {
+        oss << "__attribute__((noinline)) extern \"C\" uint8_t bench_ref_kernel(const uint64_t* row, const uint64_t* err) noexcept {\n";
+        oss << "    uint8_t out = 0U;\n";
+        oss << "    for (int i = 0; i < 8; ++i) {\n";
+        oss << "        uint64_t v = row[i] & err[i]; uint32_t c = 0U;\n";
+        oss << "        for (int b = 0; b < 64; ++b) { c += static_cast<uint32_t>(v & 1ULL); v >>= 1U; }\n";
+        oss << "        out |= static_cast<uint8_t>((c & 1U) << i);\n    }\n    return out;\n}\n";
+        oss << "__attribute__((noinline)) extern \"C\" uint8_t bench_synth_kernel(const uint64_t* row, const uint64_t* err) noexcept {\n";
+        oss << "    return rudra_synth::rudra_qldpc_syndrome_parity_vec64(row, err);\n}\n";
+    } else if (kernel_id == "ascon_sbox_vec8") {
+        oss << "__attribute__((noinline)) extern \"C\" void bench_ref_kernel(const uint64_t* in, uint64_t* out) noexcept {\n";
+        oss << "    for (int lane = 0; lane < 8; ++lane) {\n";
+        oss << "        uint64_t x0 = in[0 * 8 + lane], x1 = in[1 * 8 + lane], x2 = in[2 * 8 + lane], x3 = in[3 * 8 + lane], x4 = in[4 * 8 + lane];\n";
+        oss << "        x0 ^= x4; x4 ^= x3; x2 ^= x1;\n";
+        oss << "        const uint64_t t0 = (~x0) & x1, t1 = (~x1) & x2, t2 = (~x2) & x3, t3 = (~x3) & x4, t4 = (~x4) & x0;\n";
+        oss << "        x0 ^= t1; x1 ^= t2; x2 ^= t3; x3 ^= t4; x4 ^= t0;\n";
+        oss << "        x1 ^= x0; x0 ^= x4; x3 ^= x2; x2 = ~x2;\n";
+        oss << "        out[0 * 8 + lane] = x0; out[1 * 8 + lane] = x1; out[2 * 8 + lane] = x2; out[3 * 8 + lane] = x3; out[4 * 8 + lane] = x4;\n";
+        oss << "    }\n}\n";
+        oss << "__attribute__((noinline)) extern \"C\" void bench_synth_kernel(const uint64_t* in, uint64_t* out) noexcept {\n";
+        oss << "    rudra_synth::rudra_ascon_sbox_vec8(in, out);\n}\n";
+    }
+
+    oss << "\nint main() {\n";
+    oss << "#if defined(__linux__)\n";
+    oss << "    const int pin = " << pin_core << ";\n";
+    oss << "    if (pin >= 0 && pin < CPU_SETSIZE) {\n";
+    oss << "        cpu_set_t set; CPU_ZERO(&set); CPU_SET(pin, &set);\n";
+    oss << "        (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);\n";
+    oss << "    }\n#endif\n";
+    oss << "    const bool use_tsc = " << (caps.has_rdtscp ? "true" : "false") << ";\n";
+    oss << "    bool eq_ok = true;\n";
+    oss << "    constexpr int kRounds = 25;\n    constexpr int kInner = 2048;\n";
+    oss << "    std::vector<double> ref_s(kRounds), syn_s(kRounds);\n";
+
+    if (kernel_id == "hqc_gf28_vec64_mul" || kernel_id == "aes_sbox_gfni_vec64") {
+        oss << "    alignas(64) uint8_t buf_in[64], buf_ref[64], buf_syn[64];\n";
+        oss << "    for (int base = 0; base < 256; ++base) {\n";
+        oss << "        for (int i = 0; i < 64; ++i) buf_in[i] = static_cast<uint8_t>((base + i) & 0xFF);\n";
+        oss << "        bench_ref_kernel(buf_in, buf_ref); bench_synth_kernel(buf_in, buf_syn);\n";
+        oss << "        for (int i = 0; i < 64; ++i) if (buf_ref[i] != buf_syn[i]) eq_ok = false;\n";
+        oss << "    }\n";
+        oss << "    for (int w = 0; w < 512; ++w) { bench_ref_kernel(buf_in, buf_ref); bench_synth_kernel(buf_in, buf_syn); buf_in[0] ^= buf_ref[0] ^ buf_syn[0]; }\n";
+        oss << "    dno(buf_in[0]);\n";
+        oss << "    for (int r = 0; r < kRounds; ++r) {\n";
+        oss << "        uint64_t a = static_cast<uint64_t>(r);\n";
+        oss << "        const uint64_t t0 = bench_timer(use_tsc);\n";
+        oss << "        for (int c = 0; c < kInner; ++c) { buf_in[0] = static_cast<uint8_t>(a); bench_ref_kernel(buf_in, buf_ref); a = clobber(a ^ buf_ref[c & 63]); }\n";
+        oss << "        const uint64_t t1 = bench_timer(use_tsc); dno(a);\n";
+        oss << "        ref_s[r] = static_cast<double>(t1 >= t0 ? t1 - t0 : 0ULL) / kInner;\n";
+        oss << "        uint64_t b = static_cast<uint64_t>(r);\n";
+        oss << "        const uint64_t t2 = bench_timer(use_tsc);\n";
+        oss << "        for (int c = 0; c < kInner; ++c) { buf_in[0] = static_cast<uint8_t>(b); bench_synth_kernel(buf_in, buf_syn); b = clobber(b ^ buf_syn[c & 63]); }\n";
+        oss << "        const uint64_t t3 = bench_timer(use_tsc); dno(b);\n";
+        oss << "        syn_s[r] = static_cast<double>(t3 >= t2 ? t3 - t2 : 0ULL) / kInner;\n    }\n";
+    } else if (kernel_id == "keccak_chi_vec8" || kernel_id == "ascon_sbox_vec8") {
+        oss << "    alignas(64) uint64_t st[40], ref_o[40], syn_o[40];\n";
+        oss << "    for (int s = 0; s < 512; ++s) {\n";
+        oss << "        for (int i = 0; i < 40; ++i) st[i] = static_cast<uint64_t>(s * 41 + i) * 0x9E3779B97F4A7C15ULL;\n";
+        oss << "        bench_ref_kernel(st, ref_o); bench_synth_kernel(st, syn_o);\n";
+        oss << "        for (int i = 0; i < 40; ++i) if (ref_o[i] != syn_o[i]) eq_ok = false;\n";
+        oss << "    }\n";
+        oss << "    for (int w = 0; w < 512; ++w) { bench_ref_kernel(st, ref_o); bench_synth_kernel(st, syn_o); st[0] ^= ref_o[0] ^ syn_o[0]; }\n";
+        oss << "    dno(st[0]);\n";
+        oss << "    for (int r = 0; r < kRounds; ++r) {\n";
+        oss << "        uint64_t a = static_cast<uint64_t>(r);\n";
+        oss << "        const uint64_t t0 = bench_timer(use_tsc);\n";
+        oss << "        for (int c = 0; c < kInner; ++c) { st[0] = a; bench_ref_kernel(st, ref_o); a = clobber(a ^ ref_o[c & 31]); }\n";
+        oss << "        const uint64_t t1 = bench_timer(use_tsc); dno(a);\n";
+        oss << "        ref_s[r] = static_cast<double>(t1 >= t0 ? t1 - t0 : 0ULL) / kInner;\n";
+        oss << "        uint64_t b = static_cast<uint64_t>(r);\n";
+        oss << "        const uint64_t t2 = bench_timer(use_tsc);\n";
+        oss << "        for (int c = 0; c < kInner; ++c) { st[0] = b; bench_synth_kernel(st, syn_o); b = clobber(b ^ syn_o[c & 31]); }\n";
+        oss << "        const uint64_t t3 = bench_timer(use_tsc); dno(b);\n";
+        oss << "        syn_s[r] = static_cast<double>(t3 >= t2 ? t3 - t2 : 0ULL) / kInner;\n    }\n";
+    } else if (kernel_id == "hqc_gf28_rs_butterfly64") {
+        oss << "    alignas(64) uint8_t bx[64], by[64], ar[64], as_[64];\n";
+        oss << "    for (int base = 0; base < 256; ++base) {\n";
+        oss << "        for (int i = 0; i < 64; ++i) { bx[i] = static_cast<uint8_t>((base + i) & 0xFF); by[i] = static_cast<uint8_t>((base * 3 + i) & 0xFF); ar[i] = as_[i] = static_cast<uint8_t>((base ^ i) & 0xFF); }\n";
+        oss << "        bench_ref_kernel(bx, by, ar); bench_synth_kernel(bx, by, as_);\n";
+        oss << "        for (int i = 0; i < 64; ++i) if (ar[i] != as_[i]) eq_ok = false;\n";
+        oss << "    }\n";
+        oss << "    for (int w = 0; w < 512; ++w) { bench_ref_kernel(bx, by, ar); bench_synth_kernel(bx, by, as_); bx[0] ^= ar[0] ^ as_[0]; }\n";
+        oss << "    dno(bx[0]);\n";
+        oss << "    for (int r = 0; r < kRounds; ++r) {\n";
+        oss << "        uint64_t a = static_cast<uint64_t>(r);\n";
+        oss << "        const uint64_t t0 = bench_timer(use_tsc);\n";
+        oss << "        for (int c = 0; c < kInner; ++c) { bx[0] = static_cast<uint8_t>(a); bench_ref_kernel(bx, by, ar); a = clobber(a ^ ar[c & 63]); }\n";
+        oss << "        const uint64_t t1 = bench_timer(use_tsc); dno(a);\n";
+        oss << "        ref_s[r] = static_cast<double>(t1 >= t0 ? t1 - t0 : 0ULL) / kInner;\n";
+        oss << "        uint64_t b = static_cast<uint64_t>(r);\n";
+        oss << "        const uint64_t t2 = bench_timer(use_tsc);\n";
+        oss << "        for (int c = 0; c < kInner; ++c) { bx[0] = static_cast<uint8_t>(b); bench_synth_kernel(bx, by, as_); b = clobber(b ^ as_[c & 63]); }\n";
+        oss << "        const uint64_t t3 = bench_timer(use_tsc); dno(b);\n";
+        oss << "        syn_s[r] = static_cast<double>(t3 >= t2 ? t3 - t2 : 0ULL) / kInner;\n    }\n";
+    } else if (kernel_id == "qldpc_syndrome_parity_vec64") {
+        oss << "    alignas(64) uint64_t row[8], err[8];\n";
+        oss << "    for (int s = 0; s < 512; ++s) {\n";
+        oss << "        for (int i = 0; i < 8; ++i) { row[i] = static_cast<uint64_t>(s * 17 + i) * 0x9E3779B97F4A7C15ULL; err[i] = static_cast<uint64_t>(s * 31 + i) * 0xD1B54A32D192ED03ULL; }\n";
+        oss << "        if (bench_ref_kernel(row, err) != bench_synth_kernel(row, err)) eq_ok = false;\n";
+        oss << "    }\n";
+        oss << "    for (int w = 0; w < 512; ++w) { row[0] ^= static_cast<uint64_t>(bench_ref_kernel(row, err) ^ bench_synth_kernel(row, err)); }\n";
+        oss << "    dno(row[0]);\n";
+        oss << "    for (int r = 0; r < kRounds; ++r) {\n";
+        oss << "        uint64_t a = static_cast<uint64_t>(r);\n";
+        oss << "        const uint64_t t0 = bench_timer(use_tsc);\n";
+        oss << "        for (int c = 0; c < kInner; ++c) { err[0] = a; a = clobber(a ^ static_cast<uint64_t>(bench_ref_kernel(row, err)) ^ static_cast<uint64_t>(c)); }\n";
+        oss << "        const uint64_t t1 = bench_timer(use_tsc); dno(a);\n";
+        oss << "        ref_s[r] = static_cast<double>(t1 >= t0 ? t1 - t0 : 0ULL) / kInner;\n";
+        oss << "        uint64_t b = static_cast<uint64_t>(r);\n";
+        oss << "        const uint64_t t2 = bench_timer(use_tsc);\n";
+        oss << "        for (int c = 0; c < kInner; ++c) { err[0] = b; b = clobber(b ^ static_cast<uint64_t>(bench_synth_kernel(row, err)) ^ static_cast<uint64_t>(c)); }\n";
+        oss << "        const uint64_t t3 = bench_timer(use_tsc); dno(b);\n";
+        oss << "        syn_s[r] = static_cast<double>(t3 >= t2 ? t3 - t2 : 0ULL) / kInner;\n    }\n";
+    } else {
+        oss << "    const int check_n = " << (kernel_id == "hqc_gf28_mul_const" ? 256 : 512) << ";\n";
+        oss << "    for (int i = 0; i < check_n; ++i) {\n";
+        oss << "        const uint64_t x = static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(i);\n";
+        oss << "        if (bench_ref_kernel(x) != bench_synth_kernel(x)) eq_ok = false;\n    }\n";
+        oss << "    uint64_t warm = 0x1234ULL;\n";
+        oss << "    for (int w = 0; w < 512; ++w) warm = clobber(warm ^ bench_ref_kernel(warm) ^ bench_synth_kernel(warm));\n";
+        oss << "    dno(warm);\n";
+        oss << "    for (int r = 0; r < kRounds; ++r) {\n";
+        oss << "        uint64_t a = 0xC0FFEEULL + static_cast<uint64_t>(r);\n";
+        oss << "        const uint64_t t0 = bench_timer(use_tsc);\n";
+        oss << "        for (int c = 0; c < kInner; ++c) a = clobber(bench_ref_kernel(a) ^ static_cast<uint64_t>(c));\n";
+        oss << "        const uint64_t t1 = bench_timer(use_tsc); dno(a);\n";
+        oss << "        ref_s[r] = static_cast<double>(t1 >= t0 ? t1 - t0 : 0ULL) / kInner;\n";
+        oss << "        uint64_t b = 0xC0FFEEULL + static_cast<uint64_t>(r);\n";
+        oss << "        const uint64_t t2 = bench_timer(use_tsc);\n";
+        oss << "        for (int c = 0; c < kInner; ++c) b = clobber(bench_synth_kernel(b) ^ static_cast<uint64_t>(c));\n";
+        oss << "        const uint64_t t3 = bench_timer(use_tsc); dno(b);\n";
+        oss << "        syn_s[r] = static_cast<double>(t3 >= t2 ? t3 - t2 : 0ULL) / kInner;\n    }\n";
+    }
+
+    oss << "    std::sort(ref_s.begin(), ref_s.end());\n";
+    oss << "    std::sort(syn_s.begin(), syn_s.end());\n";
+    oss << "    std::printf(\"%d %.6f %.6f %.6f %.6f\\n\", eq_ok ? 1 : 0, ref_s[kRounds/2], ref_s[0], syn_s[kRounds/2], syn_s[0]);\n";
+    oss << "    return eq_ok ? 0 : 3;\n}\n";
+    return oss.str();
+}
+
+} // namespace
+
+NativeBenchReport run_native_benchmark(
+    std::string_view kernel_id,
+    const std::string& synth_header_path,
+    const CpuCapabilities& caps,
+    int pin_core) {
+    NativeBenchReport rep;
+    rep.kernel = std::string(kernel_id);
+    rep.used_rdtscp = caps.has_rdtscp;
+    rep.emitted_header_path = synth_header_path;
+
+    TernlogMatch chi_m;
+    TernlogMatch xor3_m;
+    const uint8_t chi_imm = synthesize_keccak_chi_ternlog_auto(chi_m) ? chi_m.imm8 : 0xD2U;
+    const uint8_t xor3_imm = synthesize_xor3_ternlog_auto(xor3_m) ? xor3_m.imm8 : 0x96U;
+    fill_kernel_meta(rep, chi_imm, xor3_imm);
+
+    if (!is_valid_kernel_id(kernel_id)) {
+        rep.error_note = "Kernel identifier rejected by allowlist.";
+        return rep;
+    }
+
+#if !(defined(__linux__) || defined(__unix__))
+    (void)pin_core;
+    rep.error_note = "Native subprocess bench harness requires POSIX.";
+    return rep;
+#else
+    if (kernel_id == "hqc_gf28_vec64_mul") {
+        rep.active_isa_path = (caps.has_avx512f && caps.has_gfni) ? "avx512f+gfni" : (caps.has_gfni ? "sse+gfni" : "portable-ct");
+    } else if (kernel_id == "aes_sbox_gfni_vec64") {
+        rep.active_isa_path = (caps.has_avx512f && caps.has_gfni) ? "avx512f+gfni (inv)" : "portable-ct";
+    } else if (kernel_id == "hqc_gf28_rs_butterfly64") {
+        rep.active_isa_path = (caps.has_avx512f && caps.has_gfni) ? "avx512f+gfni+ternlog" : "portable-ct";
+    } else if (kernel_id == "keccak_chi_vec8" || kernel_id == "ascon_sbox_vec8") {
+        rep.active_isa_path = caps.has_avx512f ? "avx512f (ternlog zmm)" : "portable-ct";
+    } else if (kernel_id == "qldpc_syndrome_parity_vec64") {
+        rep.active_isa_path = (caps.has_avx512f && caps.has_vpopcntdq) ? "avx512f+vpopcntdq" : "portable-ct";
+    } else if (kernel_id == "hqc_gf28_mul_const") {
+        rep.active_isa_path = caps.has_gfni ? "gfni (xmm)" : "portable-ct";
+    } else if (kernel_id == "keccak_chi_row64") {
+        rep.active_isa_path = "native-x86-64 (gpr andn+xor, MaxSAT avoided xmm cross)";
+    } else {
+        rep.active_isa_path = caps.has_avx2 ? "native-x86-64 (bmi1/bmi2/avx2)" : "native-x86-64";
+    }
+
+    const std::string tmp_src = "/tmp/rudra_nbench_" + rep.kernel + ".cpp";
+    const std::string tmp_bin = "/tmp/rudra_nbench_" + rep.kernel;
+    const std::string abs_hdr = synth_header_path.empty()
+        ? std::string()
+        : std::filesystem::absolute(synth_header_path).string();
+
+    {
+        std::ofstream ofs(tmp_src, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            rep.error_note = "Failed to write temporary native benchmark source.";
+            return rep;
+        }
+        ofs << build_native_bench_source(kernel_id, abs_hdr, caps, pin_core);
+    }
+
+    std::vector<std::string> compile_args = {
+        "g++", "-O3", "-std=c++20", "-Wall", "-Wextra", "-Wno-unused-function", "-march=native",
+        tmp_src, "-o", tmp_bin
+    };
+    if (caps.has_rdtscp) compile_args.push_back("-pthread");
+
+    {
+        std::ostringstream cmd;
+        for (std::size_t i = 0; i < compile_args.size(); ++i) {
+            if (i > 0) cmd << ' ';
+            cmd << compile_args[i];
+        }
+        rep.compiler_cmd = cmd.str();
+    }
+
+    const ProcOutput comp = run_exec_capture(compile_args);
+    if (comp.exit_code != 0) {
+        rep.error_note = "Native compile failed: " + comp.stdout_text.substr(0, 240);
+        std::error_code ec;
+        std::filesystem::remove(tmp_src, ec);
+        return rep;
+    }
+    rep.compiled = true;
+
+    const ObjdumpAudit oa = audit_binary_objdump(tmp_bin);
+    if (oa.available) {
+        rep.objdump_available = true;
+        rep.ref_insn_count = oa.ref_insns;
+        rep.synth_insn_count = oa.synth_insns;
+        rep.key_simd_opcode = oa.key_simd_opcode;
+        rep.objdump_zen4_trap_clean = oa.zen4_trap_clean;
+    }
+
+    const ProcOutput run = run_exec_capture({tmp_bin});
+    std::error_code ec;
+    std::filesystem::remove(tmp_src, ec);
+    std::filesystem::remove(tmp_bin, ec);
+
+    if (run.exit_code != 0 && run.exit_code != 3) {
+        rep.error_note = "Native benchmark execution failed: " + run.stdout_text.substr(0, 240);
+        return rep;
+    }
+
+    int eq_flag = 0;
+    double ref_med = 0.0, ref_min = 0.0, syn_med = 0.0, syn_min = 0.0;
+    std::istringstream iss(run.stdout_text);
+    if (!(iss >> eq_flag >> ref_med >> ref_min >> syn_med >> syn_min)) {
+        rep.error_note = "Unable to parse native benchmark output.";
+        return rep;
+    }
+
+    rep.executed = true;
+    rep.equivalence_verified = (eq_flag == 1);
+    rep.native_ref_median_cycles = ref_med;
+    rep.native_ref_min_cycles = ref_min;
+    rep.native_synth_median_cycles = syn_med;
+    rep.native_synth_min_cycles = syn_min;
+    rep.native_speedup_ratio = (syn_med > 0.0 && ref_med > 0.0) ? (ref_med / syn_med) : 1.0;
+
+    // Strict Zero-Ego Native Rule.
+    if (rep.equivalence_verified && rep.native_synth_median_cycles <= rep.native_ref_median_cycles) {
+        rep.zero_ego_native_winner = "synth";
+    } else {
+        rep.zero_ego_native_winner = "ref";
+    }
+    return rep;
+#endif
+}
+
+NativeBenchReport run_vector_benchmark_with_header(
+    std::string_view kernel_id,
+    const CpuCapabilities& caps,
+    uint8_t chi_imm8_auto,
+    uint8_t xor3_imm8_auto,
+    int pin_core) {
+    const std::string hdr_src = emit_vector_kernel_header(kernel_id, chi_imm8_auto, xor3_imm8_auto);
+    const std::string hdr_path = "results/best_" + std::string(kernel_id) + ".hpp";
+    const std::filesystem::path p(hdr_path);
+    if (p.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(p.parent_path(), ec);
+    }
+    {
+        std::ofstream ofs(hdr_path, std::ios::binary | std::ios::trunc);
+        ofs << hdr_src;
+    }
+    const CtGateReport ctg = CtGate::verify_emitted_source(hdr_src);
+    NativeBenchReport rep = run_native_benchmark(kernel_id, hdr_path, caps, pin_core);
+    if (!ctg.passed) {
+        rep.objdump_zen4_trap_clean = false;
+        rep.error_note = "Emitted header rejected by CT/Zen-4 trap gate.";
+    }
+    rep.header_sha256 = sha256_file_hex(hdr_path);
+    return rep;
+}
+
+ProofResult prove_ascon_sbox_certified(
+    uint8_t chi_imm8_auto,
+    const std::string& proof_dir) {
+    // Build full 64-bit IR DAG for the NIST LWC Ascon 5-bit S-box:
+    //   ref_p: textbook (~x_i) & x_{i+1} + XOR sequence
+    //   syn_p: algebraically equivalent XOR + ANDNOT form matching VPTERNLOGQ(imm8=chi_imm8_auto)
+    Program ref_p;
+    ref_p.name = "ascon_sbox_ref";
+    ref_p.num_inputs = 5U;
+    ref_p.bit_width = 64U;
+    auto mk_bin = [](Program& p, Op op, uint32_t a, uint32_t b) {
+        Node n; n.op = op; n.a = a; n.b = b; return p.add_node(n);
+    };
+    auto mk_not = [](Program& p, uint32_t a) {
+        Node n; n.op = Op::NOT; n.a = a; return p.add_node(n);
+    };
+    {
+        uint32_t x0 = ref_p.add_input(0U), x1 = ref_p.add_input(1U), x2 = ref_p.add_input(2U);
+        uint32_t x3 = ref_p.add_input(3U), x4 = ref_p.add_input(4U);
+        x0 = mk_bin(ref_p, Op::XOR, x0, x4);
+        x4 = mk_bin(ref_p, Op::XOR, x4, x3);
+        x2 = mk_bin(ref_p, Op::XOR, x2, x1);
+        const uint32_t t0 = mk_bin(ref_p, Op::AND, mk_not(ref_p, x0), x1);
+        const uint32_t t1 = mk_bin(ref_p, Op::AND, mk_not(ref_p, x1), x2);
+        const uint32_t t2 = mk_bin(ref_p, Op::AND, mk_not(ref_p, x2), x3);
+        const uint32_t t3 = mk_bin(ref_p, Op::AND, mk_not(ref_p, x3), x4);
+        const uint32_t t4 = mk_bin(ref_p, Op::AND, mk_not(ref_p, x4), x0);
+        const uint32_t y0 = mk_bin(ref_p, Op::XOR, x0, t1);
+        const uint32_t y1 = mk_bin(ref_p, Op::XOR, x1, t2);
+        const uint32_t y2 = mk_bin(ref_p, Op::XOR, x2, t3);
+        const uint32_t y3 = mk_bin(ref_p, Op::XOR, x3, t4);
+        const uint32_t y4 = mk_bin(ref_p, Op::XOR, x4, t0);
+        const uint32_t z1 = mk_bin(ref_p, Op::XOR, y1, y0);
+        const uint32_t z0 = mk_bin(ref_p, Op::XOR, y0, y4);
+        const uint32_t z3 = mk_bin(ref_p, Op::XOR, y3, y2);
+        const uint32_t z2 = mk_not(ref_p, y2);
+        ref_p.outputs = {z0, z1, z2, z3, y4};
+    }
+
+    Program syn_p;
+    syn_p.name = "ascon_sbox_vpternlogq";
+    syn_p.num_inputs = 5U;
+    syn_p.bit_width = 64U;
+    {
+        uint32_t x0 = syn_p.add_input(0U), x1 = syn_p.add_input(1U), x2 = syn_p.add_input(2U);
+        uint32_t x3 = syn_p.add_input(3U), x4 = syn_p.add_input(4U);
+        x0 = mk_bin(syn_p, Op::XOR, x0, x4);
+        x4 = mk_bin(syn_p, Op::XOR, x4, x3);
+        x2 = mk_bin(syn_p, Op::XOR, x2, x1);
+        // Synthesized VPTERNLOGQ(a, b, c, imm8) form: ANDNOT + XOR when imm8 == 0xD2.
+        const uint32_t y0 = mk_bin(syn_p, Op::XOR, x0, mk_bin(syn_p, Op::ANDNOT, x1, x2));
+        const uint32_t y1 = mk_bin(syn_p, Op::XOR, x1, mk_bin(syn_p, Op::ANDNOT, x2, x3));
+        const uint32_t y2 = mk_bin(syn_p, Op::XOR, x2, mk_bin(syn_p, Op::ANDNOT, x3, x4));
+        const uint32_t y3 = mk_bin(syn_p, Op::XOR, x3, mk_bin(syn_p, Op::ANDNOT, x4, x0));
+        const uint32_t y4 = mk_bin(syn_p, Op::XOR, x4, mk_bin(syn_p, Op::ANDNOT, x0, x1));
+        const uint32_t z1 = mk_bin(syn_p, Op::XOR, y1, y0);
+        const uint32_t z0 = mk_bin(syn_p, Op::XOR, y0, y4);
+        const uint32_t z3 = mk_bin(syn_p, Op::XOR, y3, y2);
+        const uint32_t z2 = mk_bin(syn_p, Op::XOR, y2, syn_p.add_const(~0ULL));
+        syn_p.outputs = {z0, z1, z2, z3, y4};
+    }
+
+    // Verify imm8 matches the exact chi rule before certifying full 64-bit S-box miter.
+    ProofResult pr = prove_equivalence(ref_p, syn_p, 200000ULL, 4096ULL, "ascon_sbox_vec8", proof_dir);
+    if (chi_imm8_auto != 0xD2U) {
+        pr.verdict = EquivVerdict::UNVERIFIED_BOUNDED;
+        pr.cert_status = "UNVERIFIED";
+        pr.note = "Ascon VPTERNLOGQ imm8 did not equal 0xD2.";
+    }
+    return pr;
+}
+
+} // namespace rudra

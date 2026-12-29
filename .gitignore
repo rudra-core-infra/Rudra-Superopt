@@ -1,0 +1,12 @@
+build/
+dist/
+*.o
+*.so
+*.a
+*.out
+*.zip
+*.tmp
+*.log
+.bench_venv/
+__pycache__/
+.DS_Store
