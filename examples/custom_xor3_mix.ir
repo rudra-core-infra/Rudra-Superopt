@@ -1,0 +1,15 @@
+# Rudra-Superopt v1.1.0 Custom IR Example: 3-input XOR mix with redundant ops
+# Computes: (a ^ b ^ c) ^ (a ^ a) ^ 0
+# Pipeline: E-Graph cancels redundant ops, then discovers VPTERNLOGQ imm8 = 0x96
+#           with certified CDCL DRAT + LRAT proof export.
+kernel custom_xor3_mix 64 3
+a = in 0
+b = in 1
+c = in 2
+dup = xor a a
+ab = xor a b
+abc = xor ab c
+t1 = xor abc dup
+z0 = const 0
+y = xor t1 z0
+out y

@@ -1,0 +1,12 @@
+# Rudra-Superopt v1.1.0 Custom IR Example: Keccak chi single-row step
+# Computes: a ^ ((~b) & c)
+# Pipeline: E-Graph lowers (~b) & c -> ANDNOT(b, c), then discovers VPTERNLOGQ imm8 = 0xD2
+#           with certified CDCL DRAT + LRAT proof export.
+kernel custom_keccak_chi3 64 3
+a = in 0
+b = in 1
+c = in 2
+nb = not b
+t = and nb c
+y = xor a t
+out y

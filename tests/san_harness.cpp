@@ -3,6 +3,7 @@
 #include "egraph.hpp"
 #include "equiv_prover.hpp"
 #include "ir.hpp"
+#include "ir_parser.hpp"
 #include "json_writer.hpp"
 #include "kernels.hpp"
 #include "maxsat_extractor.hpp"
@@ -541,6 +542,81 @@ void test_v05_bitstrata_ann() {
     check(rep.recall_at_10 == 1.0, "ANN recall@10 must equal exactly 1.0");
 }
 
+void test_v110_ir_parser_and_custom_pipeline() {
+    // 1. Valid example 1: Keccak chi (auto-discovers 0xD2 + DRAT/LRAT UNSAT_PROVEN).
+    const IrParseResult r_chi = parse_ir_file("examples/custom_keccak_chi3.ir");
+    check(r_chi.ok, "examples/custom_keccak_chi3.ir must parse cleanly");
+    check(r_chi.program.name == "custom_keccak_chi3", "chi IR name mismatch");
+    check(r_chi.program.bit_width == 64U && r_chi.program.num_inputs == 3U, "chi IR header mismatch");
+    check(CtGate::verify_ir(r_chi.program).passed, "chi IR must pass CT gate");
+    const EGraphResult eg_chi = EGraph::optimize(r_chi.program, 6U);
+    auto tls_chi = discover_all_ternlogs(eg_chi.program, 2U);
+    if (tls_chi.empty()) tls_chi = discover_all_ternlogs(r_chi.program, 2U);
+    check(!tls_chi.empty() && tls_chi[0].imm8 == 0xD2U, "custom_keccak_chi3.ir must auto-discover imm8=0xD2");
+    check(tls_chi[0].drat_proof_verified && tls_chi[0].lrat_proof_verified,
+          "custom_keccak_chi3.ir ternlog must have verified DRAT+LRAT proof");
+    const ProofResult pr_chi = prove_equivalence(r_chi.program, eg_chi.program);
+    check(pr_chi.verdict == EquivVerdict::PROVEN_EQUIV_SAT_UNSAT && pr_chi.cert_status == "UNSAT_PROVEN",
+          "custom_keccak_chi3.ir e-graph equivalence must be UNSAT_PROVEN");
+
+    // 2. Valid example 2: 3-input XOR mix (cancels redundant ops + discovers 0x96).
+    const IrParseResult r_xor = parse_ir_file("examples/custom_xor3_mix.ir");
+    check(r_xor.ok, "examples/custom_xor3_mix.ir must parse cleanly");
+    const ProgramStats st_xor_before = r_xor.program.compute_stats();
+    const EGraphResult eg_xor = EGraph::optimize(r_xor.program, 6U);
+    const ProgramStats st_xor_after = eg_xor.program.compute_stats();
+    check(st_xor_after.live_nodes < st_xor_before.live_nodes,
+          "custom_xor3_mix.ir e-graph must cancel redundant ops");
+    auto tls_xor = discover_all_ternlogs(eg_xor.program, 2U);
+    check(!tls_xor.empty() && tls_xor[0].imm8 == 0x96U, "custom_xor3_mix.ir must auto-discover imm8=0x96");
+    check(tls_xor[0].drat_proof_verified && tls_xor[0].lrat_proof_verified,
+          "custom_xor3_mix.ir ternlog must have verified DRAT+LRAT proof");
+    const ProofResult pr_xor = prove_equivalence(r_xor.program, eg_xor.program);
+    check(pr_xor.verdict == EquivVerdict::PROVEN_EQUIV_SAT_UNSAT && pr_xor.cert_status == "UNSAT_PROVEN",
+          "custom_xor3_mix.ir e-graph equivalence must be UNSAT_PROVEN");
+
+    // 3. Acyclic out-of-order definitions accepted & topologically sorted.
+    const char* ooo_ir =
+        "kernel ooo_ok 64 2\n"
+        "y = xor a b\n"
+        "a = in 0\n"
+        "b = in 1\n"
+        "out y\n";
+    const IrParseResult r_ooo = parse_ir_text(ooo_ir);
+    check(r_ooo.ok, "acyclic forward-reference IR should topologically sort cleanly");
+    check(r_ooo.program.eval_vec({0x55ULL, 0xAAULL})[0] == 0xFFULL, "topological eval correctness");
+
+    // 4. Exhaustive malformed / fuzz input rejection (zero crashes / UB).
+    const char* bad_inputs[] = {
+        "",
+        "   # comment only\n",
+        "v0 = in 0\nout v0\n",                                   // missing kernel header
+        "kernel ../evil 64 1\nv0 = in 0\nout v0\n",              // path traversal name
+        "kernel bad_bw 12 1\nv0 = in 0\nout v0\n",               // unsupported bit width
+        "kernel bad_ni 64 0\nv0 = const 1\nout v0\n",            // zero inputs
+        "kernel bad_in 64 2\nv0 = in 2\nout v0\n",               // input out of range
+        "kernel undef_r 64 1\nv0 = xor a b\nout v0\n",           // undefined register
+        "kernel dup_r 64 1\nv0 = in 0\nv0 = not v0\nout v0\n",   // duplicate definition
+        "kernel cyc_r 64 1\nv0 = in 0\nv1 = xor v0 v2\nv2 = xor v0 v1\nout v1\n", // cycle
+        "kernel self_cyc 64 1\nv0 = not v0\nout v0\n",           // self-cycle
+        "kernel bad_op 64 2\nv0 = in 0\nv1 = in 1\nv2 = secret_branch v0 v1\nout v2\n", // disallowed op
+        "kernel unk_op 64 1\nv0 = in 0\nv1 = foobar v0\nout v1\n", // unknown op
+        "kernel arity_xor 64 1\nv0 = in 0\nv1 = xor v0\nout v1\n", // wrong arity
+        "kernel arity_not 64 1\nv0 = in 0\nv1 = not v0 v0\nout v1\n", // wrong arity
+        "kernel no_out 64 1\nv0 = in 0\n",                       // missing out
+        "kernel bad_sh 64 1\nv0 = in 0\nv1 = shl v0 64\nout v1\n", // shift >= 64
+        "kernel neg_c 64 1\nv0 = const -5\nout v0\n",            // negative constant
+        "kernel dup_k 64 1\nkernel dup_k 64 1\nv0 = in 0\nout v0\n", // duplicate kernel
+        "kernel dup_o 64 1\nv0 = in 0\nout v0\nout v0\n",        // duplicate out
+        "kernel aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 64 1\nv0 = in 0\nout v0\n", // >64 char name
+    };
+    for (const char* bad : bad_inputs) {
+        const IrParseResult br = parse_ir_text(bad);
+        check(!br.ok, "malformed IR input must be cleanly rejected");
+    }
+    check(!parse_ir_file("examples/does_not_exist_12345.ir").ok, "missing IR file must return error");
+}
+
 } // namespace
 
 int main() {
@@ -556,8 +632,9 @@ int main() {
         test_ternlog_and_v03_vectors();
         test_v04_certified_drat_maxsat_ascon();
         test_v05_bitstrata_ann();
+        test_v110_ir_parser_and_custom_pipeline();
         test_determinism_1t_2t_8t();
-        std::cout << "[PASS] All " << g_checks << " Rudra-Superopt v0.5 sanitizer checks succeeded.\n";
+        std::cout << "[PASS] All " << g_checks << " Rudra-Superopt v1.1.0 sanitizer checks succeeded.\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "[FAIL] " << ex.what() << "\n";

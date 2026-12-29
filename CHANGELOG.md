@@ -2,6 +2,13 @@
 
 All notable changes to **Rudra-Superopt** are documented in this file.
 
+## [1.1.0] — 2026-12-29 (`HN/Crypto Red-Team Hardened`)
+- **Live `dudect` on ALL 9/9 Kernels (Zero `n/a`):** Extended un-cropped interleaved Welch's t-test (`|t| < 4.5`, fixed class A vs random class B, 2,048 samples/class) directly into the compiled native benchmark binaries for all 6 vectorized AVX-512/GFNI/VPOPCNTDQ kernels in addition to the 3 scalar kernels. All 9/9 kernels report real `final_abs_t`, `max_abs_t`, and honest verdicts (`PASS_NO_STATISTICAL_LEAK` on 9/9).
+- **Custom External Kernel IR Input (`--ir <file.ir>`):** Added zero-dependency parser (`include/ir_parser.hpp`, `src/ir_parser.cpp`) with strict syntax/arity/range checks, safe kernel name validation, and 3-color DFS cycle detection. Runs the full pipeline (E-Graph -> RC2 MaxSAT -> `VPTERNLOGQ` discovery -> Octal CT/Zen-4 gate -> certified CDCL DRAT/LRAT miter) and emits `results/best_<name>.hpp`, `results/<name>_report.json`, and `results/proofs/<name>*.{drat,lrat}`. Added `examples/custom_keccak_chi3.ir` (`0xD2`) and `examples/custom_xor3_mix.ir` (`0x96`).
+- **Honest Proof Labels & Anti-Strawman Baseline Transparency:** Relabeled per-lane byte proofs to `EXHAUSTIVE_PER_LANE` (`hqc_gf28_vec64_mul`, `aes_sbox_gfni_vec64`), kept `UNSAT_PROVEN` strictly for DRAT+LRAT verified SAT miters, `DIFFERENTIAL` for sampled checks (`qldpc_syndrome_parity_vec64`), and added explicit `ref_baseline_desc` to every kernel report and `BENCHMARKS.md`.
+- **Zero-Annotation CI & Release Binary Target:** Added `make release-bin` target (`build/rudra_superopt_portable`) and `.github/workflows/ci.yml` using `actions/checkout@v5` with automated custom-IR JSON + DRAT/LRAT proof checks.
+- **Sanitizer Suite Expanded:** Grew from `319` to **`355 / 355`** ASan+UBSan+LSan checks covering valid custom IR pipelines, topological forward-ref sorting, and 22 malformed/fuzz rejection cases (0 errors, 0 UB, 0 leaks).
+
 ## [0.5.0] — 2026-12-29 (`Final Boss: SCEP-Vector × Rudra DRAT/LRAT/MaxSAT × BitStrata-512b-ANN`)
 - **Ported 512-bit binary Hamming ANN kernel** in `include/program_vec_index.hpp` and `src/program_vec_index.cpp`:
   - `Fingerprint512` guaranteed 64-byte aligned (`alignas(64)`, `sizeof == 64`, `AlignedAllocator<T, 64>`).

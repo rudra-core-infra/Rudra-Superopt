@@ -1,0 +1,80 @@
+{
+  "engine": "Rudra-Superopt v1.1.0 (HN/Crypto Red-Team Hardened)",
+  "mode": "custom_ir",
+  "ir_path": "examples/custom_xor3_mix.ir",
+  "kernel": "custom_xor3_mix",
+  "bit_width": 64,
+  "num_inputs": 3,
+  "num_outputs": 1,
+  "egraph": {
+    "iterations": 3,
+    "eclasses": 6,
+    "enodes": 10,
+    "rewrites_applied": 3,
+    "saturated": true,
+    "cost_before": 21,
+    "cost_after": 10
+  },
+  "ir_stats": {
+    "baseline_live_ops": 5,
+    "best_live_ops": 2,
+    "baseline_critical_path": 4,
+    "best_critical_path": 2
+  },
+  "maxsat": {
+    "maxsat_optimal": true,
+    "cost_verified": true,
+    "greedy_cost": 10,
+    "maxsat_exact_cost": 4,
+    "cores_found": 2
+  },
+  "ternlog_matches": [
+    {
+      "output_index": 0,
+      "imm8": "0x96",
+      "ops_collapsed": 2,
+      "truth_table_verified": true,
+      "sat_verified": true,
+      "drat_proof_verified": true,
+      "lrat_proof_verified": true,
+      "drat_steps": 13,
+      "lrat_steps": 13,
+      "cert_status": "UNSAT_PROVEN",
+      "drat_path": "results/proofs/custom_xor3_mix_ternlog_0x96.drat",
+      "lrat_path": "results/proofs/custom_xor3_mix_ternlog_0x96.lrat",
+      "expression_desc": "vpternlogq(vA, vB, vC, 0x96)"
+    }
+  ],
+  "ct_gate": {
+    "ir_passed": true,
+    "emitted_code_passed": true
+  },
+  "formal_proof": {
+    "verdict": "PROVEN_EQUIV_SAT_UNSAT",
+    "cert_status": "UNSAT_PROVEN",
+    "method": "cdcl-drat-lrat-tseitin-miter",
+    "drat_proof_verified": true,
+    "lrat_proof_verified": true,
+    "drat_steps": 1,
+    "lrat_steps": 1,
+    "drat_path": "results/proofs/custom_xor3_mix.drat",
+    "lrat_path": "results/proofs/custom_xor3_mix.lrat",
+    "cnf_sha256": "53e53a27e86ae6998dd913a83b2a4ce1a617c04d545eba7332d7ea9a4d79004b",
+    "note": "Certified CDCL miter returned UNSAT with verified DRAT+LRAT proofs."
+  },
+  "dudect": {
+    "samples_per_class": 2048,
+    "mean_class_a_cycles": 35.575,
+    "mean_class_b_cycles": 35.275,
+    "t_statistic": 0.1196,
+    "final_abs_t": 0.1196,
+    "max_abs_t": 1.3397,
+    "threshold": 4.5,
+    "outlier_cropping_applied": false,
+    "pass_no_leak": true,
+    "verdict": "PASS_NO_STATISTICAL_LEAK"
+  },
+  "best_header_path": "results/best_custom_xor3_mix.hpp",
+  "header_sha256": "e8e7ee890f1241785017639794763d87d924e4e8a8630115f9cf8fbc68b0af4c",
+  "all_gates_passed": true
+}

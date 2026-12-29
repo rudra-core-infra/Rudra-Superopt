@@ -1,0 +1,80 @@
+{
+  "engine": "Rudra-Superopt v1.1.0 (HN/Crypto Red-Team Hardened)",
+  "mode": "custom_ir",
+  "ir_path": "examples/custom_keccak_chi3.ir",
+  "kernel": "custom_keccak_chi3",
+  "bit_width": 64,
+  "num_inputs": 3,
+  "num_outputs": 1,
+  "egraph": {
+    "iterations": 2,
+    "eclasses": 6,
+    "enodes": 7,
+    "rewrites_applied": 1,
+    "saturated": true,
+    "cost_before": 15,
+    "cost_after": 10
+  },
+  "ir_stats": {
+    "baseline_live_ops": 3,
+    "best_live_ops": 2,
+    "baseline_critical_path": 3,
+    "best_critical_path": 2
+  },
+  "maxsat": {
+    "maxsat_optimal": true,
+    "cost_verified": true,
+    "greedy_cost": 6,
+    "maxsat_exact_cost": 4,
+    "cores_found": 2
+  },
+  "ternlog_matches": [
+    {
+      "output_index": 0,
+      "imm8": "0xD2",
+      "ops_collapsed": 2,
+      "truth_table_verified": true,
+      "sat_verified": true,
+      "drat_proof_verified": true,
+      "lrat_proof_verified": true,
+      "drat_steps": 9,
+      "lrat_steps": 9,
+      "cert_status": "UNSAT_PROVEN",
+      "drat_path": "results/proofs/custom_keccak_chi3_ternlog_0xD2.drat",
+      "lrat_path": "results/proofs/custom_keccak_chi3_ternlog_0xD2.lrat",
+      "expression_desc": "vpternlogq(vA, vB, vC, 0xD2)"
+    }
+  ],
+  "ct_gate": {
+    "ir_passed": true,
+    "emitted_code_passed": true
+  },
+  "formal_proof": {
+    "verdict": "PROVEN_EQUIV_SAT_UNSAT",
+    "cert_status": "UNSAT_PROVEN",
+    "method": "cdcl-drat-lrat-tseitin-miter",
+    "drat_proof_verified": true,
+    "lrat_proof_verified": true,
+    "drat_steps": 1,
+    "lrat_steps": 1,
+    "drat_path": "results/proofs/custom_keccak_chi3.drat",
+    "lrat_path": "results/proofs/custom_keccak_chi3.lrat",
+    "cnf_sha256": "7cccedd4b3a083ce268e2c257e6e2d8187c811449d3f722171251722cc940404",
+    "note": "Certified CDCL miter returned UNSAT with verified DRAT+LRAT proofs."
+  },
+  "dudect": {
+    "samples_per_class": 2048,
+    "mean_class_a_cycles": 33.881,
+    "mean_class_b_cycles": 33.638,
+    "t_statistic": 2.671,
+    "final_abs_t": 2.671,
+    "max_abs_t": 2.671,
+    "threshold": 4.5,
+    "outlier_cropping_applied": false,
+    "pass_no_leak": true,
+    "verdict": "PASS_NO_STATISTICAL_LEAK"
+  },
+  "best_header_path": "results/best_custom_keccak_chi3.hpp",
+  "header_sha256": "54ce325467b6e6e5b15e91c280f00beb68241637ccb8a7810857a4af1a52b66d",
+  "all_gates_passed": true
+}

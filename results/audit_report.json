@@ -1,5 +1,5 @@
 {
-  "engine": "Rudra-Superopt v0.5 (Final Boss: SCEP-Vector x Rudra DRAT/LRAT/MaxSAT x BitStrata-512b-ANN)",
+  "engine": "Rudra-Superopt v1.1.0 (HN/Crypto Red-Team Hardened)",
   "seed": 1558781990,
   "iterations": 150,
   "kernels": [

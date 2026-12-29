@@ -1,19 +1,51 @@
-name: CI (Portable + ASan/UBSan/LSan + Determinism)
+name: Rudra-Superopt CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, master ]
 
 jobs:
-  build-and-verify:
+  build-verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Compiler Info
-        run: g++ --version && lscpu | grep -E "Model name|Flags" || true
-      - name: Build Portable & Sanitizer Harness (Zero Warnings)
-        run: make clean && make portable && make test
-      - name: Verify SHA-256 Receipts Manifest
-        run: sha256sum -c results/SHA256SUMS.txt
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install toolchain dependencies
+        run: sudo apt-get update && sudo apt-get install -y g++ make python3 binutils
+
+      - name: Build native, release-bin (portable), and ASan/UBSan/LSan targets
+        run: make -j"$(nproc)" all release-bin sanitize
+
+      - name: Run ASan + UBSan + LSan harness
+        run: ./build/rudra_superopt_san
+
+      - name: Run 1T == 2T == 8T determinism audit
+        run: |
+          ./build/rudra_superopt --audit --iters 150 --seed 0x5CE92026 --json results/audit_report.json
+          python3 -c "import json; d=json.load(open('results/audit_report.json')); assert d['all_deterministic'] is True; print('[PASS] Determinism audit OK')"
+
+      - name: Run 50K 512-bit Hamming ANN benchmark
+        run: |
+          ./build/rudra_superopt --bench-ann --threads 2 --seed 0x5CE92026 --json results/ann_50k_report.json
+          python3 -c "import json; d=json.load(open('results/ann_50k_report.json')); assert d['recall_at_10'] == 1.0 and d['aligned_64_ok']; print('[PASS] ANN recall@10=1.0 OK')"
+
+      - name: Smoke test custom IR pipeline on portable release binary
+        run: |
+          ./build/rudra_superopt_portable --ir examples/custom_keccak_chi3.ir
+          ./build/rudra_superopt_portable --ir examples/custom_xor3_mix.ir
+          python3 - <<'PY'
+          import json, pathlib
+          for name, expected_imm in [("custom_keccak_chi3", "0xD2"), ("custom_xor3_mix", "0x96")]:
+              rep = json.loads(pathlib.Path(f"results/{name}_report.json").read_text())
+              assert rep["all_gates_passed"] is True, f"{name} failed gates"
+              assert any(m["imm8"] == expected_imm and m["cert_status"] == "UNSAT_PROVEN" for m in rep["ternlog_matches"]), f"{name} missing {expected_imm}"
+              assert rep["formal_proof"]["drat_proof_verified"] is True
+              assert rep["formal_proof"]["lrat_proof_verified"] is True
+              assert pathlib.Path(rep["formal_proof"]["drat_path"]).stat().st_size > 0
+              assert pathlib.Path(rep["formal_proof"]["lrat_path"]).stat().st_size > 0
+              assert pathlib.Path(rep["best_header_path"]).stat().st_size > 0
+          print("[PASS] Custom IR JSON + DRAT/LRAT certificates validated")
+          PY

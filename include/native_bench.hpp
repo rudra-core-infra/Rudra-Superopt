@@ -46,6 +46,8 @@ struct NativeBenchReport {
     std::string zero_ego_native_winner = "ref"; // "synth" or "ref"
     int64_t ref_insn_count = -1;
     int64_t synth_insn_count = -1;
+    std::string ref_baseline_desc;
+    DudectResult dudect;
     std::string emitted_header_path;
     std::string error_note;
 };

@@ -8,6 +8,7 @@ CORE_SRCS := \
 	src/cpu_features.cpp \
 	src/json_writer.cpp \
 	src/ir.cpp \
+	src/ir_parser.cpp \
 	src/egraph.cpp \
 	src/program_vec_index.cpp \
 	src/ct_gate.cpp \
@@ -27,11 +28,13 @@ NATIVE_BIN := $(BUILD_DIR)/rudra_superopt
 PORTABLE_BIN := $(BUILD_DIR)/rudra_superopt_portable
 SAN_BIN := $(BUILD_DIR)/rudra_superopt_san
 
-.PHONY: all portable sanitize test clean
+.PHONY: all portable release-bin sanitize test clean
 
 all: $(NATIVE_BIN)
 
 portable: $(PORTABLE_BIN)
+
+release-bin: $(PORTABLE_BIN)
 
 sanitize: $(SAN_BIN)
 
