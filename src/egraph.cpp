@@ -130,9 +130,11 @@ void EGraph::rebuild() {
             nds.swap(dedup);
 
             // Re-canonicalize parents for congruence closure.
+            std::vector<std::pair<ENode, uint32_t>> old_parents = std::move(classes_[cid].parents);
+            classes_[cid].parents.clear();
             std::vector<std::pair<ENode, uint32_t>> new_parents;
-            new_parents.reserve(classes_[cid].parents.size());
-            for (const auto& pr : classes_[cid].parents) {
+            new_parents.reserve(old_parents.size());
+            for (const auto& pr : old_parents) {
                 const ENode old_n = pr.first;
                 const uint32_t p_id = find_mut(pr.second);
                 const ENode new_n = canonicalize(old_n);
@@ -147,7 +149,8 @@ void EGraph::rebuild() {
                 }
                 new_parents.emplace_back(new_n, find_mut(p_id));
             }
-            classes_[cid].parents.swap(new_parents);
+            classes_[cid].parents.insert(
+                classes_[cid].parents.end(), new_parents.begin(), new_parents.end());
         }
     }
 }
@@ -268,7 +271,8 @@ void EGraph::apply_rules_pass(uint32_t max_nodes, uint32_t& applied) {
                         merges.push_back({cid, mk_unary(Op::NOT, a)});
                     } else {
                         // (x ^ y) ^ y = x (self-inverse cancellation)
-                        for (const ENode& na : classes_[find(a)].nodes) {
+                        const std::vector<ENode> nodes_a = classes_[find(a)].nodes;
+                        for (const ENode& na : nodes_a) {
                             if (na.op == Op::XOR) {
                                 if (find(na.children[0]) == find(b)) {
                                     merges.push_back({cid, na.children[1]});
@@ -277,7 +281,8 @@ void EGraph::apply_rules_pass(uint32_t max_nodes, uint32_t& applied) {
                                 }
                             }
                         }
-                        for (const ENode& nb : classes_[find(b)].nodes) {
+                        const std::vector<ENode> nodes_b = classes_[find(b)].nodes;
+                        for (const ENode& nb : nodes_b) {
                             if (nb.op == Op::XOR) {
                                 if (find(nb.children[0]) == find(a)) {
                                     merges.push_back({cid, nb.children[1]});
@@ -303,7 +308,8 @@ void EGraph::apply_rules_pass(uint32_t max_nodes, uint32_t& applied) {
                         merges.push_back({cid, a});
                     } else {
                         // Fuse (~x) & y -> ANDNOT(x, y) for BMI1/Zen4 single-op lowering.
-                        for (const ENode& na : classes_[find(a)].nodes) {
+                        const std::vector<ENode> nodes_a = classes_[find(a)].nodes;
+                        for (const ENode& na : nodes_a) {
                             if (na.op == Op::NOT) {
                                 if (find(na.children[0]) == find(b)) {
                                     merges.push_back({cid, mk_const(0ULL)});
@@ -312,7 +318,8 @@ void EGraph::apply_rules_pass(uint32_t max_nodes, uint32_t& applied) {
                                 }
                             }
                         }
-                        for (const ENode& nb : classes_[find(b)].nodes) {
+                        const std::vector<ENode> nodes_b = classes_[find(b)].nodes;
+                        for (const ENode& nb : nodes_b) {
                             if (nb.op == Op::NOT) {
                                 if (find(nb.children[0]) == find(a)) {
                                     merges.push_back({cid, mk_const(0ULL)});
@@ -337,9 +344,11 @@ void EGraph::apply_rules_pass(uint32_t max_nodes, uint32_t& applied) {
                         merges.push_back({cid, mk_const(~0ULL)});
                     } else {
                         // Branchless MUX pattern: (s & t) | ((~s) & f) -> MUX(s, t, f)
-                        for (const ENode& na : classes_[find(a)].nodes) {
+                        const std::vector<ENode> nodes_a = classes_[find(a)].nodes;
+                        const std::vector<ENode> nodes_b = classes_[find(b)].nodes;
+                        for (const ENode& na : nodes_a) {
                             if (na.op == Op::AND) {
-                                for (const ENode& nb : classes_[find(b)].nodes) {
+                                for (const ENode& nb : nodes_b) {
                                     if (nb.op == Op::ANDNOT) {
                                         if (find(nb.children[0]) == find(na.children[0])) {
                                             ENode mux;
@@ -370,7 +379,8 @@ void EGraph::apply_rules_pass(uint32_t max_nodes, uint32_t& applied) {
                         merges.push_back({cid, mk_const(0ULL)});
                     } else {
                         // (~(~x)) & y = x & y
-                        for (const ENode& na : classes_[find(a)].nodes) {
+                        const std::vector<ENode> nodes_a = classes_[find(a)].nodes;
+                        for (const ENode& na : nodes_a) {
                             if (na.op == Op::NOT) {
                                 merges.push_back({cid, mk_bin(Op::AND, na.children[0], b)});
                             }
@@ -382,7 +392,8 @@ void EGraph::apply_rules_pass(uint32_t max_nodes, uint32_t& applied) {
                     if (a_const) {
                         merges.push_back({cid, mk_const(~ca)});
                     } else {
-                        for (const ENode& na : classes_[find(a)].nodes) {
+                        const std::vector<ENode> nodes_a = classes_[find(a)].nodes;
+                        for (const ENode& na : nodes_a) {
                             if (na.op == Op::NOT) {
                                 // ~~x = x
                                 merges.push_back({cid, na.children[0]});
@@ -608,15 +619,20 @@ Program EGraph::extract(const Program& orig_meta, const std::vector<uint32_t>& r
 
     std::unordered_map<uint32_t, uint32_t> ec_to_node;
     std::unordered_set<uint32_t> visiting;
+    bool extract_failed = false;
 
     auto emit_ec = [&](auto&& self, uint32_t ec) -> uint32_t {
+        if (extract_failed) {
+            return 0U;
+        }
         ec = find(ec);
         const auto it = ec_to_node.find(ec);
         if (it != ec_to_node.end()) {
             return it->second;
         }
         if (ec >= nc || !has_best[ec] || !visiting.insert(ec).second) {
-            return out.add_const(0ULL);
+            extract_failed = true;
+            return 0U;
         }
         const ENode bn = best_node[ec];
         Node nd;
@@ -628,13 +644,20 @@ Program EGraph::extract(const Program& orig_meta, const std::vector<uint32_t>& r
         if (ar >= 2U) nd.b = self(self, bn.children[1]);
         if (ar >= 3U) nd.c = self(self, bn.children[2]);
         visiting.erase(ec);
+        if (extract_failed) {
+            return 0U;
+        }
         const uint32_t nid = out.add_node(nd);
         ec_to_node.emplace(ec, nid);
         return nid;
     };
 
     for (uint32_t r : root_eclasses) {
-        out.outputs.push_back(emit_ec(emit_ec, r));
+        const uint32_t nid = emit_ec(emit_ec, r);
+        if (extract_failed) {
+            return orig_meta.compact_dce();
+        }
+        out.outputs.push_back(nid);
     }
     return out.compact_dce();
 }

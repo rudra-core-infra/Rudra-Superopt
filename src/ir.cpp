@@ -291,16 +291,22 @@ uint32_t Program::add_const(uint64_t val) {
 }
 
 void Program::eval(const uint64_t* inputs, uint64_t* out_values, uint64_t* scratch) const noexcept {
+    const uint32_t eff_w = (bit_width == 0U)
+        ? 1U
+        : ((bit_width >= 64U) ? 64U : static_cast<uint32_t>(bit_width));
+    const uint64_t width_mask = (bit_width == 0U)
+        ? 0ULL
+        : ((bit_width >= 64U) ? ~0ULL : ((1ULL << bit_width) - 1ULL));
     const std::size_t ncount = nodes.size();
     for (std::size_t i = 0; i < ncount; ++i) {
         const Node& nd = nodes[i];
         uint64_t v = 0ULL;
         switch (nd.op) {
             case Op::INPUT:
-                v = (nd.aux < num_inputs) ? inputs[nd.aux] : 0ULL;
+                v = ((nd.aux < num_inputs) ? inputs[nd.aux] : 0ULL) & width_mask;
                 break;
             case Op::CONST:
-                v = nd.imm;
+                v = nd.imm & width_mask;
                 break;
             case Op::XOR:
                 v = scratch[nd.a] ^ scratch[nd.b];
@@ -317,18 +323,28 @@ void Program::eval(const uint64_t* inputs, uint64_t* out_values, uint64_t* scrat
             case Op::NOT:
                 v = ~scratch[nd.a];
                 break;
-            case Op::SHL:
-                v = scratch[nd.a] << (nd.imm & 63U);
+            case Op::SHL: {
+                const unsigned sh = static_cast<unsigned>(nd.imm & 63U);
+                v = (sh >= eff_w) ? 0ULL : ((scratch[nd.a] << sh) & width_mask);
                 break;
-            case Op::SHR:
-                v = scratch[nd.a] >> (nd.imm & 63U);
+            }
+            case Op::SHR: {
+                const unsigned sh = static_cast<unsigned>(nd.imm & 63U);
+                v = (sh >= eff_w) ? 0ULL : ((scratch[nd.a] & width_mask) >> sh);
                 break;
-            case Op::ROL:
-                v = rotl64(scratch[nd.a], static_cast<unsigned>(nd.imm & 63U));
+            }
+            case Op::ROL: {
+                const unsigned s = static_cast<unsigned>(nd.imm & 63U) % eff_w;
+                const uint64_t xw = scratch[nd.a] & width_mask;
+                v = (s == 0U) ? xw : (((xw << s) | (xw >> (eff_w - s))) & width_mask);
                 break;
-            case Op::ROR:
-                v = rotr64(scratch[nd.a], static_cast<unsigned>(nd.imm & 63U));
+            }
+            case Op::ROR: {
+                const unsigned s = static_cast<unsigned>(nd.imm & 63U) % eff_w;
+                const uint64_t xw = scratch[nd.a] & width_mask;
+                v = (s == 0U) ? xw : (((xw >> s) | (xw << (eff_w - s))) & width_mask);
                 break;
+            }
             case Op::ADD:
                 v = scratch[nd.a] + scratch[nd.b];
                 break;
@@ -363,10 +379,9 @@ void Program::eval(const uint64_t* inputs, uint64_t* out_values, uint64_t* scrat
                 v = scratch[nd.a];
                 break;
         }
-        scratch[i] = v;
+        scratch[i] = v & width_mask;
     }
 
-    const uint64_t width_mask = (bit_width >= 64U) ? ~0ULL : ((1ULL << bit_width) - 1ULL);
     for (std::size_t i = 0; i < outputs.size(); ++i) {
         const uint32_t idx = outputs[i];
         out_values[i] = (idx < ncount) ? (scratch[idx] & width_mask) : 0ULL;
@@ -566,6 +581,24 @@ std::string Program::dump_ir() const {
 }
 
 std::string Program::emit_cpp_header(std::string_view fn_name, bool prefer_gfni) const {
+    if (fn_name.empty()) {
+        return "";
+    }
+    const auto is_ident_start = [](char ch) noexcept {
+        return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
+    };
+    const auto is_ident_char = [&](char ch) noexcept {
+        return is_ident_start(ch) || (ch >= '0' && ch <= '9');
+    };
+    if (!is_ident_start(fn_name[0])) {
+        return "";
+    }
+    for (char ch : fn_name) {
+        if (!is_ident_char(ch)) {
+            return "";
+        }
+    }
+
     const bool has_gfni_node = [&]() {
         for (const Node& nd : nodes) {
             if (nd.op == Op::GFNI_AFFINE) return true;
@@ -632,46 +665,89 @@ std::string Program::emit_cpp_header(std::string_view fn_name, bool prefer_gfni)
     oss << "    return (s == 0U) ? x : ((x >> s) | (x << (64U - s)));\n";
     oss << "}\n";
 
-    // Only emit software GF(2^8) helpers when needed by IR nodes or as non-GFNI fallback.
+    // Refuse to emit a header if any unsupported / non-CT op is present.
     bool needs_gf28_mul_sw = false;
+    bool needs_gf28_inv_sw = false;
+    bool needs_clmul_sw = false;
     for (const Node& nd : nodes) {
-        if (nd.op == Op::GF28_MUL) {
-            needs_gf28_mul_sw = true;
-            break;
+        switch (nd.op) {
+            case Op::GF28_MUL:
+                needs_gf28_mul_sw = true;
+                break;
+            case Op::GF28_INV:
+                needs_gf28_inv_sw = true;
+                break;
+            case Op::CLMUL:
+                needs_clmul_sw = true;
+                break;
+            case Op::SECRET_BRANCH:
+            case Op::SECRET_LOAD:
+            case Op::DIV_VAR:
+            case Op::VPCOMPRESS_MEM_TRAP:
+                return "";
+            default:
+                break;
         }
+    }
+    if (needs_gf28_mul_sw || needs_gf28_inv_sw) {
+        oss << "inline uint8_t gf28_mul_byte_ct(uint8_t a, uint8_t b) noexcept {\n";
+        oss << "    uint8_t res = 0U;\n";
+        oss << "    for (int i = 0; i < 8; ++i) {\n";
+        oss << "        const uint8_t m = static_cast<uint8_t>(-static_cast<int8_t>(b & 1U));\n";
+        oss << "        res ^= static_cast<uint8_t>(a & m);\n";
+        oss << "        const uint8_t hi = static_cast<uint8_t>(-static_cast<int8_t>((a >> 7U) & 1U));\n";
+        oss << "        a = static_cast<uint8_t>((a << 1U) ^ (hi & 0x1DU));\n";
+        oss << "        b = static_cast<uint8_t>(b >> 1U);\n";
+        oss << "    }\n";
+        oss << "    return res;\n";
+        oss << "}\n";
     }
     if (needs_gf28_mul_sw) {
         oss << "inline uint64_t gf28_mul_lanes_ct(uint64_t a, uint64_t b) noexcept {\n";
         oss << "    uint64_t out = 0ULL;\n";
         oss << "    for (unsigned lane = 0U; lane < 8U; ++lane) {\n";
         oss << "        const unsigned sh = lane * 8U;\n";
-        oss << "        uint8_t aa = static_cast<uint8_t>((a >> sh) & 0xFFU);\n";
-        oss << "        uint8_t bb = static_cast<uint8_t>((b >> sh) & 0xFFU);\n";
-        oss << "        uint8_t res = 0U;\n";
-        oss << "        for (int i = 0; i < 8; ++i) {\n";
-        oss << "            const uint8_t m = static_cast<uint8_t>(-static_cast<int8_t>(bb & 1U));\n";
-        oss << "            res ^= static_cast<uint8_t>(aa & m);\n";
-        oss << "            const uint8_t hi = static_cast<uint8_t>(-static_cast<int8_t>((aa >> 7U) & 1U));\n";
-        oss << "            aa = static_cast<uint8_t>((aa << 1U) ^ (hi & 0x1DU));\n";
-        oss << "            bb = static_cast<uint8_t>(bb >> 1U);\n";
-        oss << "        }\n";
-        oss << "        out |= static_cast<uint64_t>(res) << sh;\n";
+        oss << "        const uint8_t aa = static_cast<uint8_t>((a >> sh) & 0xFFU);\n";
+        oss << "        const uint8_t bb = static_cast<uint8_t>((b >> sh) & 0xFFU);\n";
+        oss << "        out |= static_cast<uint64_t>(gf28_mul_byte_ct(aa, bb)) << sh;\n";
         oss << "    }\n";
         oss << "    return out;\n";
         oss << "}\n";
     }
+    if (needs_gf28_inv_sw) {
+        oss << "inline uint64_t gf28_inv_lanes_ct(uint64_t a) noexcept {\n";
+        oss << "    uint64_t out = 0ULL;\n";
+        oss << "    for (unsigned lane = 0U; lane < 8U; ++lane) {\n";
+        oss << "        const unsigned sh = lane * 8U;\n";
+        oss << "        const uint8_t aa = static_cast<uint8_t>((a >> sh) & 0xFFU);\n";
+        oss << "        uint8_t result = 1U;\n";
+        oss << "        uint8_t base = aa;\n";
+        oss << "        int exp = 254;\n";
+        oss << "        for (int i = 0; i < 8; ++i) {\n";
+        oss << "            const uint8_t bit = static_cast<uint8_t>(-static_cast<int8_t>(exp & 1));\n";
+        oss << "            const uint8_t prod = gf28_mul_byte_ct(result, base);\n";
+        oss << "            result = static_cast<uint8_t>((result & static_cast<uint8_t>(~bit)) | (prod & bit));\n";
+        oss << "            base = gf28_mul_byte_ct(base, base);\n";
+        oss << "            exp >>= 1;\n";
+        oss << "        }\n";
+        oss << "        const uint8_t nonzero = static_cast<uint8_t>(-static_cast<int8_t>(aa != 0U));\n";
+        oss << "        out |= static_cast<uint64_t>(static_cast<uint8_t>(result & nonzero)) << sh;\n";
+        oss << "    }\n";
+        oss << "    return out;\n";
+        oss << "}\n";
+    }
+    if (needs_clmul_sw) {
+        oss << "inline uint64_t clmul64_lo_ct(uint64_t a, uint64_t b) noexcept {\n";
+        oss << "    uint64_t res = 0ULL;\n";
+        oss << "    for (unsigned i = 0U; i < 64U; ++i) {\n";
+        oss << "        const uint64_t mask = 0ULL - ((b >> i) & 1ULL);\n";
+        oss << "        res ^= (a << i) & mask;\n";
+        oss << "    }\n";
+        oss << "    return res;\n";
+        oss << "}\n";
+    }
     if (emit_gfni_hw) {
-        oss << "inline uint64_t gfni_affine_lanes_hw_or_ct(uint64_t x, uint64_t mat_le, uint64_t mat_hw, uint8_t c) noexcept {\n";
-        oss << "#if defined(__GFNI__) && (defined(__x86_64__) || defined(_M_X64))\n";
-        oss << "    (void)mat_le;\n";
-        oss << "    const __m128i vx = _mm_cvtsi64_si128(static_cast<long long>(x));\n";
-        oss << "    const __m128i vm = _mm_cvtsi64_si128(static_cast<long long>(mat_hw));\n";
-        oss << "    // Note: C++20 constant expression imm8=0 for linear GF(2^8) mul; c XORed per byte below if non-zero.\n";
-        oss << "    const __m128i res = _mm_gf2p8affine_epi64_epi8(vx, vm, 0);\n";
-        oss << "    const uint64_t y = static_cast<uint64_t>(_mm_cvtsi128_si64(res));\n";
-        oss << "    return (c == 0U) ? y : (y ^ (static_cast<uint64_t>(c) * 0x0101010101010101ULL));\n";
-        oss << "#else\n";
-        oss << "    (void)mat_hw;\n";
+        oss << "inline uint64_t gfni_affine_lanes_ct_fallback(uint64_t x, uint64_t mat_le, uint8_t c) noexcept {\n";
         oss << "    uint64_t out = 0ULL;\n";
         oss << "    for (unsigned lane = 0U; lane < 8U; ++lane) {\n";
         oss << "        const unsigned sh = lane * 8U;\n";
@@ -687,6 +763,27 @@ std::string Program::emit_cpp_header(std::string_view fn_name, bool prefer_gfni)
         oss << "        out |= static_cast<uint64_t>(yb) << sh;\n";
         oss << "    }\n";
         oss << "    return out;\n";
+        oss << "}\n";
+        oss << "#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "__attribute__((target(\"gfni,sse2\")))\n";
+        oss << "inline uint64_t gfni_affine_lanes_gfni_hw(uint64_t x, uint64_t mat_hw, uint8_t c) noexcept {\n";
+        oss << "    const __m128i vx = _mm_cvtsi64_si128(static_cast<long long>(x));\n";
+        oss << "    const __m128i vm = _mm_cvtsi64_si128(static_cast<long long>(mat_hw));\n";
+        oss << "    const __m128i res = _mm_gf2p8affine_epi64_epi8(vx, vm, 0);\n";
+        oss << "    const uint64_t y = static_cast<uint64_t>(_mm_cvtsi128_si64(res));\n";
+        oss << "    return (c == 0U) ? y : (y ^ (static_cast<uint64_t>(c) * 0x0101010101010101ULL));\n";
+        oss << "}\n";
+        oss << "#endif\n";
+        oss << "inline uint64_t gfni_affine_lanes_hw_or_ct(uint64_t x, uint64_t mat_le, uint64_t mat_hw, uint8_t c) noexcept {\n";
+        oss << "#if defined(__GFNI__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    (void)mat_le;\n";
+        oss << "    return gfni_affine_lanes_gfni_hw(x, mat_hw, c);\n";
+        oss << "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
+        oss << "    static const bool ok = __builtin_cpu_supports(\"gfni\") && __builtin_cpu_supports(\"sse2\");\n";
+        oss << "    return ok ? gfni_affine_lanes_gfni_hw(x, mat_hw, c) : gfni_affine_lanes_ct_fallback(x, mat_le, c);\n";
+        oss << "#else\n";
+        oss << "    (void)mat_hw;\n";
+        oss << "    return gfni_affine_lanes_ct_fallback(x, mat_le, c);\n";
         oss << "#endif\n";
         oss << "}\n";
     }
@@ -806,7 +903,7 @@ std::string Program::emit_cpp_header(std::string_view fn_name, bool prefer_gfni)
                 oss << "gf28_mul_lanes_ct(v" << nd.a << ", v" << nd.b << ")";
                 break;
             case Op::GF28_INV:
-                oss << "v" << nd.a;
+                oss << "gf28_inv_lanes_ct(v" << nd.a << ")";
                 break;
             case Op::GFNI_AFFINE: {
                 const uint64_t mat_hw = pack_gfni_matrix_hw(nd.imm);
@@ -816,7 +913,7 @@ std::string Program::emit_cpp_header(std::string_view fn_name, bool prefer_gfni)
                 break;
             }
             case Op::CLMUL:
-                oss << "v" << nd.a << " ^ v" << nd.b;
+                oss << "clmul64_lo_ct(v" << nd.a << ", v" << nd.b << ")";
                 break;
             case Op::MUX:
                 oss << "(v" << nd.a << " & v" << nd.b << ") | ((~v" << nd.a << ") & v" << nd.c << ")";

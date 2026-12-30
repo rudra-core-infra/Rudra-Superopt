@@ -1,4 +1,4 @@
-# BENCHMARKS.md — Rudra-Superopt v1.1.0 (`HN/Crypto Red-Team Hardened`)
+# BENCHMARKS.md — Rudra-Superopt v1.2.0 (`HN/Crypto Red-Team Hardened`)
 
 > Research / Superoptimizer Engine — NOT FIPS-validated cryptographic software.
 
@@ -18,17 +18,17 @@
 
 ## Full Head-to-Head Native Benchmark Suite (`g++ -O3 -march=native`, 9/9 Kernels with `dudect`)
 
-| Kernel | Ref Cyc | Synth Cyc | Speedup | Winner | Insns (ref->syn) | Key Opcode | MaxSAT (g->opt) | Cert / Proof | DRAT/LRAT | dudect | Trap |
-| --- | ---: | ---: | ---: | --- | --- | --- | --- | --- | --- | ---: | --- |
-| `hqc_gf28_mul_const` | 18.224 | 9.558 | **1.907x** | `synth` | 35 -> 6 | `vgf2p8affineqb` | 20->3* | `EXHAUSTIVE` | exh | 1.225 (PASS) | PASS |
-| `keccak_chi_row64` | 5.204 | 6.075 | **0.857x** | `ref` | 19 -> 25 | `scalar/bmi` | 60->20* | `UNSAT_PROVEN` | 1/1 | 2.353 (PASS) | PASS |
-| `bit_permute_butterfly` | 18.691 | 18.691 | **1.000x** | `synth` | 34 -> 33 | `scalar/bmi` | 2619->52* | `UNSAT_PROVEN` | 1/1 | 1.585 (PASS) | PASS |
-| `hqc_gf28_vec64_mul` | 69.243 | 31.287 | **2.213x** | `synth` | 85 -> 6 | `vgf2p8affineqb` | - | `EXHAUSTIVE_PER_LANE` | exh-lane | 1.052 (PASS) | PASS |
-| `keccak_chi_vec8` | 34.282 | 30.353 | **1.129x** | `synth` | 96 -> 20 | `vpternlogq` | - | `UNSAT_PROVEN` | 9/9 | 4.200 (PASS) | PASS |
-| `aes_sbox_gfni_vec64` | 959.209 | 30.119 | **31.848x** | `synth` | 206 -> 6 | `vgf2p8affineinvqb` | - | `EXHAUSTIVE_PER_LANE` | exh-lane | 1.891 (PASS) | PASS |
-| `hqc_gf28_rs_butterfly64` | 81.201 | 34.664 | **2.343x** | `synth` | 190 -> 10 | `vgf2p8affineqb+vpternlogq` | - | `UNSAT_PROVEN` | 13/13 | 1.578 (PASS) | PASS |
-| `qldpc_syndrome_parity_vec64` | 133.070 | 33.050 | **4.026x** | `synth` | 288 -> 10 | `vpopcntq` | - | `DIFFERENTIAL` | diff | 1.382 (PASS) | PASS |
-| `ascon_sbox_vec8` | 36.576 | 34.239 | **1.068x** | `synth` | 84 -> 28 | `vpternlogq` | - | `UNSAT_PROVEN` | 1/1 | 4.380 (PASS) | PASS |
+| Kernel | Ref Cyc | Synth Cyc | Speedup | Winner | Insns (ref->syn) | Key Opcode | MaxSAT (g->opt) | Cert / Proof | Scope | DRAT/LRAT | dudect | Trap |
+| --- | ---: | ---: | ---: | --- | --- | --- | --- | --- | --- | --- | ---: | --- |
+| `hqc_gf28_mul_const` | 18.670 | 9.792 | **1.907x** | `synth` | 35 -> 6 | `vgf2p8affineqb` | 20->3* | `EXHAUSTIVE` | `full_kernel` | exh | 1.395 (PASS) | PASS |
+| `keccak_chi_row64` | 5.353 | 6.224 | **0.860x** | `ref` | 19 -> 25 | `scalar/bmi` | 60->20* | `UNSAT_PROVEN` | `full_kernel` | 1/1 | 1.326 (PASS) | PASS |
+| `bit_permute_butterfly` | 18.776 | 18.776 | **1.000x** | `synth` | 34 -> 33 | `scalar/bmi` | 2619->52* | `UNSAT_PROVEN` | `full_kernel` | 1/1 | 1.340 (PASS) | PASS |
+| `hqc_gf28_vec64_mul` | 65.972 | 30.926 | **2.133x** | `synth` | 85 -> 6 | `vgf2p8affineqb` | - | `EXHAUSTIVE_PER_LANE` | `full_kernel` | exh-lane | 1.548 (PASS) | PASS |
+| `keccak_chi_vec8` | 33.645 | 32.688 | **1.029x** | `synth` | 96 -> 20 | `vpternlogq` | - | `SUBDAG_ONLY_UNSAT_PROVEN` | `subdag_only_chi_row` | subdag | 2.438 (PASS) | PASS |
+| `aes_sbox_gfni_vec64` | 934.379 | 30.098 | **31.045x** | `synth` | 206 -> 6 | `vgf2p8affineinvqb` | - | `EXHAUSTIVE_PER_LANE` | `full_kernel` | exh-lane | 1.977 (PASS) | PASS |
+| `hqc_gf28_rs_butterfly64` | 78.419 | 33.071 | **2.371x** | `synth` | 190 -> 10 | `vgf2p8affineqb+vpternlogq` | - | `SUBDAG_ONLY_UNSAT_PROVEN` | `subdag_only_xor3` | subdag | 1.779 (PASS) | PASS |
+| `qldpc_syndrome_parity_vec64` | 129.969 | 32.370 | **4.015x** | `synth` | 288 -> 10 | `vpopcntq` | - | `DIFFERENTIAL` | `full_kernel` | diff | 1.478 (PASS) | PASS |
+| `ascon_sbox_vec8` | 37.510 | 35.493 | **1.057x** | `synth` | 84 -> 28 | `vpternlogq` | - | `UNSAT_PROVEN` | `full_kernel` | 1/1 | 4.285 (PASS) | PASS |
 
 ## Baseline Transparency (`ref_baseline_desc`)
 
@@ -48,7 +48,7 @@
 
 | Archive States | Table Size | align64 | Backend | recall@10 | Scalar 1T QPS | SIMD 1T QPS | SIMD Speedup | Avg Query (us) | OpenMP QPS (6T) | OMP Speedup | VmRSS / VmHWM (MiB) |
 | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 50000 | 3.05 MiB | PASS | `avx512-vpopcntdq` | **1.0000** | 6699.50 | 16797.25 | **2.507x** | 59.53 | 49267.65 | **7.354x** | 11.08 / 11.08 |
+| 50000 | 3.05 MiB | PASS | `avx512-vpopcntdq` | **1.0000** | 6668.78 | 16583.04 | **2.487x** | 60.30 | 16430.75 | **2.464x** | 11.15 / 11.15 |
 
 ## Honest Notes & Integrity
 - `*` denotes `maxsat_optimal: true` proven by Option [2] `Rc2MaxSatEngine`.

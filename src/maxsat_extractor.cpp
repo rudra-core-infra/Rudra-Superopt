@@ -23,13 +23,7 @@ using rudra::verify_apex::WcnfFormula;
 // so scalar `keccak_chi_row64` chooses pure GPR `andn` + `xor` (cost ~2) over
 // XMM-only `vpternlogq` (cost 1 + 6 crossing penalty = 7), while wide 512-bit ZMM
 // kernels receive full SIMD throughput credit (cost 1 vs 2 scalar ops).
-struct LoweringOption {
-    uint32_t class_id = 0;
-    uint32_t cost = 1;
-    bool is_xmm_crossing = false;
-    bool is_simd_win = false;
-    std::vector<uint32_t> child_classes;
-};
+// LoweringOption is declared in maxsat_extractor.hpp.
 
 uint64_t eval_greedy_choice_cost(
     const std::vector<LoweringOption>& options,
@@ -63,6 +57,8 @@ uint32_t enode_zen4_cost_units(const Node& nd, bool is_wide_simd) noexcept {
     return std::max<uint32_t>(1U, c);
 }
 
+} // namespace
+
 // Compute naive greedy upper-bound cost when a class shares nodes across siblings
 // (greedy duplicates shared subexpression costs if not extracted jointly).
 MaxSatExtractResult solve_lowering_graph_maxsat(
@@ -89,6 +85,36 @@ MaxSatExtractResult solve_lowering_graph_maxsat(
     for (uint32_t i = 0; i < static_cast<uint32_t>(options.size()); ++i) {
         if (options[i].class_id < num_classes) {
             class_opts[options[i].class_id].push_back(i);
+        }
+    }
+
+    // F-14: Reject empty root/referenced e-classes and self-loops cleanly.
+    if (class_opts[root_class].empty()) {
+        res.hard_infeasible = true;
+        res.maxsat_optimal = false;
+        res.cost_verified = false;
+        res.note = "Invalid lowering graph: root e-class has no options.";
+        res.elapsed_ms = static_cast<double>(read_monotonic_ns() - t0) / 1e6;
+        return res;
+    }
+    for (const LoweringOption& opt : options) {
+        for (uint32_t ch : opt.child_classes) {
+            if (ch == opt.class_id) {
+                res.hard_infeasible = true;
+                res.maxsat_optimal = false;
+                res.cost_verified = false;
+                res.note = "Invalid cyclic lowering graph: self-loop detected.";
+                res.elapsed_ms = static_cast<double>(read_monotonic_ns() - t0) / 1e6;
+                return res;
+            }
+            if (ch >= num_classes || class_opts[ch].empty()) {
+                res.hard_infeasible = true;
+                res.maxsat_optimal = false;
+                res.cost_verified = false;
+                res.note = "Invalid lowering graph: referenced child e-class is empty or out of bounds.";
+                res.elapsed_ms = static_cast<double>(read_monotonic_ns() - t0) / 1e6;
+                return res;
+            }
         }
     }
 
@@ -122,12 +148,10 @@ MaxSatExtractResult solve_lowering_graph_maxsat(
     for (uint32_t o = 0; o < num_opts; ++o) {
         const LoweringOption& opt = options[o];
         for (uint32_t ch : opt.child_classes) {
-            if (ch < num_classes && ch != opt.class_id) {
-                wf.hard_clauses.push_back({
-                    dimacs_to_lit(-opt_var(o)),
-                    dimacs_to_lit(cls_var(ch))
-                });
-            }
+            wf.hard_clauses.push_back({
+                dimacs_to_lit(-opt_var(o)),
+                dimacs_to_lit(cls_var(ch))
+            });
         }
         // Soft clause: paying cost `opt.cost` if option `o` is selected.
         // Falsifying unit literal (-opt_var(o)) incurs penalty `opt.cost`.
@@ -167,8 +191,6 @@ MaxSatExtractResult solve_lowering_graph_maxsat(
     }
     return res;
 }
-
-} // namespace
 
 MaxSatExtractResult extract_program_maxsat_report(
     const Program& baseline,
@@ -247,12 +269,27 @@ MaxSatExtractResult extract_program_maxsat_report(
         opt_tl.is_xmm_crossing = !is_wide_simd;
         opt_tl.is_simd_win = is_wide_simd;
         // Inputs referenced by ternlog leaves (cost 0 in GPR or already loaded in ZMM).
+        std::vector<uint8_t> covered_outputs(p.outputs.size(), 0U);
         for (const TernlogMatch& tm : tms) {
+            if (tm.output_index < covered_outputs.size()) {
+                covered_outputs[tm.output_index] = 1U;
+            }
             for (uint32_t arg : tm.arg_nodes) {
                 if (arg < n_nodes &&
                     std::find(opt_tl.child_classes.begin(), opt_tl.child_classes.end(), arg) == opt_tl.child_classes.end()) {
                     opt_tl.child_classes.push_back(arg);
                 }
+            }
+        }
+        // Include any outputs not collapsed by a TernlogMatch so multi-output cost stays exact.
+        for (std::size_t oi = 0; oi < p.outputs.size(); ++oi) {
+            if (covered_outputs[oi]) {
+                continue;
+            }
+            const uint32_t out_nid = p.outputs[oi];
+            if (out_nid < n_nodes &&
+                std::find(opt_tl.child_classes.begin(), opt_tl.child_classes.end(), out_nid) == opt_tl.child_classes.end()) {
+                opt_tl.child_classes.push_back(out_nid);
             }
         }
         const uint32_t oid = static_cast<uint32_t>(options.size());

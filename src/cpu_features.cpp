@@ -43,6 +43,33 @@ std::string read_cpuinfo_field(const char* key) {
     return {};
 }
 
+#if defined(PORTABLE) && (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+uint64_t read_xcr0_u64() noexcept {
+    uint32_t eax = 0U;
+    uint32_t edx = 0U;
+    // xgetbv with ECX=0 (XCR0)
+    asm volatile(".byte 0x0f, 0x01, 0xd0" : "=a"(eax), "=d"(edx) : "c"(0U));
+    return (static_cast<uint64_t>(edx) << 32U) | static_cast<uint64_t>(eax);
+}
+
+bool os_supports_avx_state(bool require_zmm) noexcept {
+    unsigned int eax = 0U;
+    unsigned int ebx = 0U;
+    unsigned int ecx = 0U;
+    unsigned int edx = 0U;
+    if (!__get_cpuid(1U, &eax, &ebx, &ecx, &edx)) {
+        return false;
+    }
+    const bool osxsave = ((ecx & (1U << 27U)) != 0U);
+    if (!osxsave) {
+        return false;
+    }
+    const uint64_t xcr0 = read_xcr0_u64();
+    const uint64_t mask = require_zmm ? 0xE6ULL : 0x6ULL;
+    return (xcr0 & mask) == mask;
+}
+#endif
+
 #if defined(PORTABLE)
 bool cpuinfo_has_flag(const char* flag) {
     std::ifstream ifs("/proc/cpuinfo");
@@ -125,16 +152,18 @@ CpuCapabilities detect_cpu_capabilities() {
     caps.has_vpclmulqdq = (__builtin_cpu_supports("vpclmulqdq") != 0);
     caps.has_vpopcntdq = (__builtin_cpu_supports("avx512vpopcntdq") != 0);
 #else
+    const bool os_ymm_ok = os_supports_avx_state(false);
+    const bool os_zmm_ok = os_supports_avx_state(true);
     caps.has_sse42 = cpuinfo_has_flag("sse4_2");
     caps.has_popcnt = cpuinfo_has_flag("popcnt");
     caps.has_pclmulqdq = cpuinfo_has_flag("pclmulqdq");
-    caps.has_avx2 = cpuinfo_has_flag("avx2");
-    caps.has_avx512f = cpuinfo_has_flag("avx512f");
-    caps.has_avx512bw = cpuinfo_has_flag("avx512bw");
-    caps.has_avx512vl = cpuinfo_has_flag("avx512vl");
-    caps.has_gfni = cpuinfo_has_flag("gfni");
-    caps.has_vpclmulqdq = cpuinfo_has_flag("vpclmulqdq");
-    caps.has_vpopcntdq = cpuinfo_has_flag("avx512_vpopcntdq");
+    caps.has_avx2 = os_ymm_ok && cpuinfo_has_flag("avx2");
+    caps.has_avx512f = os_zmm_ok && cpuinfo_has_flag("avx512f");
+    caps.has_avx512bw = os_zmm_ok && cpuinfo_has_flag("avx512bw");
+    caps.has_avx512vl = os_zmm_ok && cpuinfo_has_flag("avx512vl");
+    caps.has_gfni = os_ymm_ok && cpuinfo_has_flag("gfni");
+    caps.has_vpclmulqdq = os_ymm_ok && cpuinfo_has_flag("vpclmulqdq");
+    caps.has_vpopcntdq = os_zmm_ok && cpuinfo_has_flag("avx512_vpopcntdq");
 #endif
 
     // Check RDTSCP support via extended CPUID leaf 0x80000001 EDX bit 27.
@@ -231,6 +260,9 @@ bool pin_current_thread(int core_id) {
 }
 
 AlignedArena::AlignedArena(std::size_t capacity_bytes) {
+    if (capacity_bytes > std::numeric_limits<std::size_t>::max() - 63U) {
+        throw std::bad_alloc();
+    }
     const std::size_t aligned_cap = (capacity_bytes + 63U) & ~static_cast<std::size_t>(63U);
     if (aligned_cap == 0U) {
         return;

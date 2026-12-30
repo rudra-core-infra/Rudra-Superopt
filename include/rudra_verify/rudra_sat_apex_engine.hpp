@@ -652,7 +652,8 @@ public:
             for (uint32_t l : st.lits) fout << lit_to_dimacs(l) << " ";
             fout << "0\n";
         }
-        return true;
+        fout.flush();
+        return fout.good();
     }
 
     // Export DIMACS CNF file (for standalone external DRAT/LRAT proof verification!)
@@ -664,7 +665,8 @@ public:
             for (uint32_t l : cl) fout << lit_to_dimacs(l) << " ";
             fout << "0\n";
         }
-        return true;
+        fout.flush();
+        return fout.good();
     }
 
     // Export official ASCII LRAT file (<id> <lits...> 0 <hint_ids...> 0 | <id> d <del_ids...> 0)
@@ -684,7 +686,8 @@ public:
                 fout << "0\n";
             }
         }
-        return true;
+        fout.flush();
+        return fout.good();
     }
 
     // Clean-Room Linear-Time LRAT Verifier (zero search, zero solver trust — cake_lpr / lrat-check semantics!)
@@ -3474,9 +3477,11 @@ public:
             auto chk = DratProofChecker::verify(orig, proof_steps);
             rep.drat_proof_verified = chk.verified;
             if (chk.verified && !cfg.export_drat_path.empty()) {
-                DratProofChecker::export_drat_file(proof_steps, cfg.export_drat_path);
+                if (!DratProofChecker::export_drat_file(proof_steps, cfg.export_drat_path)) {
+                    rep.drat_proof_verified = false;
+                }
             }
-            if (chk.verified && cfg.emit_and_verify_lrat) {
+            if (rep.drat_proof_verified && cfg.emit_and_verify_lrat) {
                 std::vector<LratStep> lrat;
                 std::string lerr;
                 if (DratProofChecker::synthesize_and_verify_lrat(orig, proof_steps, lrat, lerr)) {
@@ -3484,15 +3489,20 @@ public:
                     rep.lrat_steps = lrat.size();
                     std::string lp = resolve_lrat_path();
                     if (!lp.empty()) {
-                        DratProofChecker::export_lrat_file(lrat, lp);
-                        rep.lrat_path = lp;
+                        if (DratProofChecker::export_lrat_file(lrat, lp)) {
+                            rep.lrat_path = lp;
+                        } else {
+                            rep.lrat_proof_verified = false;
+                        }
                     }
                 }
             }
-            if (chk.verified) {
+            if (rep.drat_proof_verified) {
                 rep.proof_type = rep.lrat_proof_verified ? (ok_tag + "+LRAT_VERIFIED") : ok_tag;
             } else if (rep.proof_type == "NONE") {
-                rep.proof_type = "DRAT_CHECK_FAIL:" + chk.failure_reason;
+                rep.proof_type = chk.verified
+                    ? "DRAT_EXPORT_FAIL"
+                    : ("DRAT_CHECK_FAIL:" + chk.failure_reason);
             }
         };
 

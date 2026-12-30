@@ -27,55 +27,107 @@ bool is_ternlog_bitwise_op(Op op) noexcept {
 
 uint64_t eval_cone_node(
     const Program& p,
-    uint32_t id,
+    uint32_t root_id,
     const std::unordered_map<uint32_t, uint64_t>& frontier_vals,
     std::unordered_map<uint32_t, uint64_t>& memo) {
-    const auto fit = frontier_vals.find(id);
-    if (fit != frontier_vals.end()) {
-        return fit->second;
-    }
-    const auto mit = memo.find(id);
-    if (mit != memo.end()) {
-        return mit->second;
-    }
-    const Node& nd = p.nodes[id];
-    uint64_t v = 0ULL;
-    switch (nd.op) {
-        case Op::CONST:
-            v = nd.imm;
-            break;
-        case Op::NOT:
-            v = ~eval_cone_node(p, nd.a, frontier_vals, memo);
-            break;
-        case Op::XOR:
-            v = eval_cone_node(p, nd.a, frontier_vals, memo) ^
-                eval_cone_node(p, nd.b, frontier_vals, memo);
-            break;
-        case Op::AND:
-            v = eval_cone_node(p, nd.a, frontier_vals, memo) &
-                eval_cone_node(p, nd.b, frontier_vals, memo);
-            break;
-        case Op::OR:
-            v = eval_cone_node(p, nd.a, frontier_vals, memo) |
-                eval_cone_node(p, nd.b, frontier_vals, memo);
-            break;
-        case Op::ANDNOT:
-            v = (~eval_cone_node(p, nd.a, frontier_vals, memo)) &
-                eval_cone_node(p, nd.b, frontier_vals, memo);
-            break;
-        case Op::MUX: {
-            const uint64_t s = eval_cone_node(p, nd.a, frontier_vals, memo);
-            const uint64_t t = eval_cone_node(p, nd.b, frontier_vals, memo);
-            const uint64_t f = eval_cone_node(p, nd.c, frontier_vals, memo);
-            v = (s & t) | ((~s) & f);
-            break;
+    auto lookup = [&](uint32_t id, uint64_t& val_out) -> bool {
+        const auto fit = frontier_vals.find(id);
+        if (fit != frontier_vals.end()) {
+            val_out = fit->second;
+            return true;
         }
-        default:
-            v = 0ULL;
-            break;
+        const auto mit = memo.find(id);
+        if (mit != memo.end()) {
+            val_out = mit->second;
+            return true;
+        }
+        return false;
+    };
+
+    uint64_t quick = 0ULL;
+    if (lookup(root_id, quick)) {
+        return quick;
     }
-    memo.emplace(id, v);
-    return v;
+    if (root_id >= p.nodes.size()) {
+        return 0ULL;
+    }
+
+    struct EvalFrame {
+        uint32_t id = 0U;
+        uint8_t expanded = 0U;
+    };
+    std::vector<EvalFrame> stack;
+    stack.push_back({root_id, 0U});
+
+    while (!stack.empty()) {
+        EvalFrame frame = stack.back();
+        stack.pop_back();
+
+        uint64_t cached = 0ULL;
+        if (lookup(frame.id, cached)) {
+            continue;
+        }
+        if (frame.id >= p.nodes.size()) {
+            memo.emplace(frame.id, 0ULL);
+            continue;
+        }
+        const Node& nd = p.nodes[frame.id];
+        if (!frame.expanded) {
+            stack.push_back({frame.id, 1U});
+            const uint8_t ar = op_arity(nd.op);
+            if (ar >= 3U && nd.c < p.nodes.size() && !lookup(nd.c, cached)) {
+                stack.push_back({nd.c, 0U});
+            }
+            if (ar >= 2U && nd.b < p.nodes.size() && !lookup(nd.b, cached)) {
+                stack.push_back({nd.b, 0U});
+            }
+            if (ar >= 1U && nd.a < p.nodes.size() && !lookup(nd.a, cached)) {
+                stack.push_back({nd.a, 0U});
+            }
+            continue;
+        }
+
+        auto val_of = [&](uint32_t cid) -> uint64_t {
+            uint64_t cv = 0ULL;
+            return lookup(cid, cv) ? cv : 0ULL;
+        };
+
+        uint64_t v = 0ULL;
+        switch (nd.op) {
+            case Op::CONST:
+                v = nd.imm;
+                break;
+            case Op::NOT:
+                v = ~val_of(nd.a);
+                break;
+            case Op::XOR:
+                v = val_of(nd.a) ^ val_of(nd.b);
+                break;
+            case Op::AND:
+                v = val_of(nd.a) & val_of(nd.b);
+                break;
+            case Op::OR:
+                v = val_of(nd.a) | val_of(nd.b);
+                break;
+            case Op::ANDNOT:
+                v = (~val_of(nd.a)) & val_of(nd.b);
+                break;
+            case Op::MUX: {
+                const uint64_t s = val_of(nd.a);
+                const uint64_t t = val_of(nd.b);
+                const uint64_t f = val_of(nd.c);
+                v = (s & t) | ((~s) & f);
+                break;
+            }
+            default:
+                v = 0ULL;
+                break;
+        }
+        memo.emplace(frame.id, v);
+    }
+
+    uint64_t out_v = 0ULL;
+    return lookup(root_id, out_v) ? out_v : 0ULL;
 }
 
 // Collect a pure-bitwise cone rooted at `root_id` with at most 3 distinct frontier nodes.
@@ -157,76 +209,130 @@ void collect_maximal_3var_cone(
 
 int32_t encode_cone_cnf(
     const Program& p,
-    uint32_t id,
+    uint32_t root_id,
     CnfFormula& cnf,
     int32_t lit_zero,
     const std::unordered_map<uint32_t, int32_t>& frontier_lits,
     std::unordered_map<uint32_t, int32_t>& memo) {
-    const auto fit = frontier_lits.find(id);
-    if (fit != frontier_lits.end()) {
-        return fit->second;
+    auto lookup = [&](uint32_t id, int32_t& lit_out) -> bool {
+        const auto fit = frontier_lits.find(id);
+        if (fit != frontier_lits.end()) {
+            lit_out = fit->second;
+            return true;
+        }
+        const auto mit = memo.find(id);
+        if (mit != memo.end()) {
+            lit_out = mit->second;
+            return true;
+        }
+        return false;
+    };
+
+    int32_t quick = lit_zero;
+    if (lookup(root_id, quick)) {
+        return quick;
     }
-    const auto mit = memo.find(id);
-    if (mit != memo.end()) {
-        return mit->second;
+    if (root_id >= p.nodes.size()) {
+        return lit_zero;
     }
-    const Node& nd = p.nodes[id];
-    int32_t out = lit_zero;
-    switch (nd.op) {
-        case Op::CONST:
-            out = (nd.imm & 1ULL) ? -lit_zero : lit_zero;
-            break;
-        case Op::NOT: {
-            const int32_t a = encode_cone_cnf(p, nd.a, cnf, lit_zero, frontier_lits, memo);
-            out = -a;
-            break;
+
+    struct EncFrame {
+        uint32_t id = 0U;
+        uint8_t expanded = 0U;
+    };
+    std::vector<EncFrame> stack;
+    stack.push_back({root_id, 0U});
+
+    while (!stack.empty()) {
+        EncFrame frame = stack.back();
+        stack.pop_back();
+
+        int32_t cached = lit_zero;
+        if (lookup(frame.id, cached)) {
+            continue;
         }
-        case Op::XOR: {
-            const int32_t a = encode_cone_cnf(p, nd.a, cnf, lit_zero, frontier_lits, memo);
-            const int32_t b = encode_cone_cnf(p, nd.b, cnf, lit_zero, frontier_lits, memo);
-            out = cnf.new_var();
-            cnf.add_xor(out, a, b);
-            break;
+        if (frame.id >= p.nodes.size()) {
+            memo.emplace(frame.id, lit_zero);
+            continue;
         }
-        case Op::AND: {
-            const int32_t a = encode_cone_cnf(p, nd.a, cnf, lit_zero, frontier_lits, memo);
-            const int32_t b = encode_cone_cnf(p, nd.b, cnf, lit_zero, frontier_lits, memo);
-            out = cnf.new_var();
-            cnf.add_and(out, a, b);
-            break;
+        const Node& nd = p.nodes[frame.id];
+        if (!frame.expanded) {
+            stack.push_back({frame.id, 1U});
+            const uint8_t ar = op_arity(nd.op);
+            if (ar >= 3U && nd.c < p.nodes.size() && !lookup(nd.c, cached)) {
+                stack.push_back({nd.c, 0U});
+            }
+            if (ar >= 2U && nd.b < p.nodes.size() && !lookup(nd.b, cached)) {
+                stack.push_back({nd.b, 0U});
+            }
+            if (ar >= 1U && nd.a < p.nodes.size() && !lookup(nd.a, cached)) {
+                stack.push_back({nd.a, 0U});
+            }
+            continue;
         }
-        case Op::OR: {
-            const int32_t a = encode_cone_cnf(p, nd.a, cnf, lit_zero, frontier_lits, memo);
-            const int32_t b = encode_cone_cnf(p, nd.b, cnf, lit_zero, frontier_lits, memo);
-            out = cnf.new_var();
-            cnf.add_or(out, a, b);
-            break;
+
+        auto lit_of = [&](uint32_t cid) -> int32_t {
+            int32_t cl = lit_zero;
+            return lookup(cid, cl) ? cl : lit_zero;
+        };
+
+        int32_t out = lit_zero;
+        switch (nd.op) {
+            case Op::CONST:
+                out = (nd.imm & 1ULL) ? -lit_zero : lit_zero;
+                break;
+            case Op::NOT:
+                out = -lit_of(nd.a);
+                break;
+            case Op::XOR: {
+                const int32_t a = lit_of(nd.a);
+                const int32_t b = lit_of(nd.b);
+                out = cnf.new_var();
+                cnf.add_xor(out, a, b);
+                break;
+            }
+            case Op::AND: {
+                const int32_t a = lit_of(nd.a);
+                const int32_t b = lit_of(nd.b);
+                out = cnf.new_var();
+                cnf.add_and(out, a, b);
+                break;
+            }
+            case Op::OR: {
+                const int32_t a = lit_of(nd.a);
+                const int32_t b = lit_of(nd.b);
+                out = cnf.new_var();
+                cnf.add_or(out, a, b);
+                break;
+            }
+            case Op::ANDNOT: {
+                const int32_t a = lit_of(nd.a);
+                const int32_t b = lit_of(nd.b);
+                out = cnf.new_var();
+                cnf.add_and(out, -a, b);
+                break;
+            }
+            case Op::MUX: {
+                const int32_t s = lit_of(nd.a);
+                const int32_t t = lit_of(nd.b);
+                const int32_t f = lit_of(nd.c);
+                const int32_t st = cnf.new_var();
+                cnf.add_and(st, s, t);
+                const int32_t nf = cnf.new_var();
+                cnf.add_and(nf, -s, f);
+                out = cnf.new_var();
+                cnf.add_or(out, st, nf);
+                break;
+            }
+            default:
+                out = lit_zero;
+                break;
         }
-        case Op::ANDNOT: {
-            const int32_t a = encode_cone_cnf(p, nd.a, cnf, lit_zero, frontier_lits, memo);
-            const int32_t b = encode_cone_cnf(p, nd.b, cnf, lit_zero, frontier_lits, memo);
-            out = cnf.new_var();
-            cnf.add_and(out, -a, b);
-            break;
-        }
-        case Op::MUX: {
-            const int32_t s = encode_cone_cnf(p, nd.a, cnf, lit_zero, frontier_lits, memo);
-            const int32_t t = encode_cone_cnf(p, nd.b, cnf, lit_zero, frontier_lits, memo);
-            const int32_t f = encode_cone_cnf(p, nd.c, cnf, lit_zero, frontier_lits, memo);
-            const int32_t st = cnf.new_var();
-            cnf.add_and(st, s, t);
-            const int32_t nf = cnf.new_var();
-            cnf.add_and(nf, -s, f);
-            out = cnf.new_var();
-            cnf.add_or(out, st, nf);
-            break;
-        }
-        default:
-            out = lit_zero;
-            break;
+        memo.emplace(frame.id, out);
     }
-    memo.emplace(id, out);
-    return out;
+
+    int32_t out_lit = lit_zero;
+    return lookup(root_id, out_lit) ? out_lit : lit_zero;
 }
 
 int32_t encode_ternlog_imm8_cnf(CnfFormula& cnf, int32_t lit_zero, int32_t a, int32_t b, int32_t c, uint8_t imm8) {

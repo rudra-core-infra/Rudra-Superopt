@@ -22,6 +22,7 @@ struct NativeBenchReport {
     bool executed = false;
     bool equivalence_verified = false;
     std::string proof_method;
+    std::string proof_scope = "full_kernel";
     bool drat_proof_verified = false;
     bool lrat_proof_verified = false;
     uint64_t drat_steps = 0;

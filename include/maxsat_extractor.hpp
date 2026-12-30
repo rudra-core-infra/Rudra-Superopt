@@ -51,6 +51,21 @@ MaxSatExtractResult extract_program_maxsat_report(
     uint32_t egraph_iters = 6U,
     double time_limit_sec = 5.0);
 
+struct LoweringOption {
+    uint32_t class_id = 0;
+    uint32_t cost = 1;
+    bool is_xmm_crossing = false;
+    bool is_simd_win = false;
+    std::vector<uint32_t> child_classes;
+};
+
+MaxSatExtractResult solve_lowering_graph_maxsat(
+    const std::vector<LoweringOption>& options,
+    uint32_t num_classes,
+    uint32_t root_class,
+    uint64_t greedy_cost_baseline,
+    double time_limit_sec = 5.0);
+
 // Standalone exact weighted-choice extraction test helper (used by sanitizer tests).
 MaxSatExtractResult solve_maxsat_choice_graph_demo();
 

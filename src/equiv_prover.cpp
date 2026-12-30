@@ -82,10 +82,10 @@ SatSolveResult solve_cnf_certified(
         for (const auto& cl : cnf.clauses) {
             if (cl.empty()) {
                 res.status = SatStatus::UNSAT;
-                res.drat_proof_generated = true;
-                res.drat_proof_verified = true;
-                res.lrat_proof_verified = true;
-                res.cert_status = "UNSAT_PROVEN";
+                res.drat_proof_generated = false;
+                res.drat_proof_verified = false;
+                res.lrat_proof_verified = false;
+                res.cert_status = "TRIVIAL_EMPTY_CLAUSE";
                 return res;
             }
         }
@@ -406,6 +406,9 @@ bool bitblast_program(
     const std::vector<BitVec>& input_bits,
     uint8_t width,
     std::vector<BitVec>& out_bits) {
+    if (width == 0U || width > 64U) {
+        return false;
+    }
     const int32_t lit_zero = ctx.lit_zero;
     const std::size_t nc = p.nodes.size();
     std::vector<BitVec> node_bits(nc);
@@ -420,13 +423,20 @@ bool bitblast_program(
 
     for (std::size_t i = 0; i < nc; ++i) {
         const Node& nd = p.nodes[i];
+        const uint8_t ar = op_arity(nd.op);
+        if ((ar >= 1U && nd.a >= i) ||
+            (ar >= 2U && nd.b >= i) ||
+            (ar >= 3U && nd.c >= i)) {
+            return false;
+        }
         BitVec bv(width, lit_zero);
 
         switch (nd.op) {
             case Op::INPUT:
-                if (nd.aux < input_bits.size()) {
-                    bv = input_bits[nd.aux];
+                if (nd.aux >= input_bits.size() || input_bits[nd.aux].size() < width) {
+                    return false;
                 }
+                bv = input_bits[nd.aux];
                 break;
             case Op::CONST:
                 bv = const_bv(nd.imm);
@@ -570,11 +580,14 @@ ProofResult prove_equivalence(
     ProofResult pr;
     const uint64_t t0 = read_monotonic_ns();
 
-    if (ref.num_inputs != synth.num_inputs || ref.outputs.size() != synth.outputs.size()) {
+    if (ref.num_inputs != synth.num_inputs ||
+        ref.outputs.size() != synth.outputs.size() ||
+        ref.bit_width != synth.bit_width ||
+        ref.bit_width == 0U) {
         pr.verdict = EquivVerdict::COUNTEREXAMPLE_FOUND;
         pr.method = "signature-mismatch";
         pr.cert_status = "COUNTEREXAMPLE_FOUND";
-        pr.note = "Input or output arity mismatch between reference and synthesized kernel.";
+        pr.note = "Input/output arity or bit_width mismatch (or zero bit_width) between reference and synthesized kernel.";
         pr.elapsed_ms = static_cast<double>(read_monotonic_ns() - t0) / 1e6;
         return pr;
     }
@@ -858,7 +871,7 @@ DudectResult run_dudect_check(
             m2_1 += d * (val - mean1);
         }
 
-        if (n0 > 32.0 && n1 > 32.0 && (step % 16ULL == 0ULL)) {
+        if (n0 > 32.0 && n1 > 32.0) {
             const double var0 = m2_0 / (n0 - 1.0);
             const double var1 = m2_1 / (n1 - 1.0);
             const double denom = std::sqrt(var0 / n0 + var1 / n1);

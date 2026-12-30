@@ -430,6 +430,9 @@ IrParseResult parse_ir_file(const std::string& path) {
     std::string buf(static_cast<std::size_t>(sz), '\0');
     if (!buf.empty()) {
         ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        if (!ifs.good() || ifs.gcount() != static_cast<std::streamsize>(buf.size())) {
+            return make_err(0U, "Short read or I/O error while reading IR file: " + path);
+        }
     }
     return parse_ir_text(buf, path);
 }

@@ -2,6 +2,28 @@
 
 All notable changes to **Rudra-Superopt** are documented in this file.
 
+## [1.2.0] — 2026-12-29 (`23/23 Forensic DNA Audit Closed`)
+- **Batch 1 (`F-01`..`F-10`, 2 P0 + 8 P1):**
+  - Constant-time `gf28_inv_lanes_ct` and `clmul64_lo_ct` emission matching `Program::eval` bit-for-bit; refuse header emission on unsupported ops or `COUNTEREXAMPLE_FOUND` (`F-01`).
+  - Eliminated iterator invalidation in `EGraph::rebuild` and `EGraph::apply_rules_pass` (`F-02`).
+  - Dynamic `AlignedArena` sizing for DAGs >512 nodes in `run_scep_vector_search` (`F-03`).
+  - Strict `bit_width` mismatch / zero check in `prove_equivalence` (`F-04`) and width-aware masking/shifts/rotates in `Program::eval` (`F-05`).
+  - Honest `proof_scope` labels (`subdag_only_chi_row`, `subdag_only_xor3`, `full_kernel`) in JSON reports and `BENCHMARKS.md` (`F-06`).
+  - Removed fake DRAT/LRAT flags on trivial empty clause (`TRIVIAL_EMPTY_CLAUSE`, `F-07`).
+  - Multi-output MaxSAT extraction now includes unmatched outputs (`F-08`).
+  - Private `mkdtemp` benchmark directories with unconditional RAII cleanup (`F-09`).
+  - Explicit `extract_failed` fallback to `orig_meta.compact_dce()` in `EGraph::extract` (`F-10`).
+- **Batch 2 (`F-11`..`F-23`, 8 P2 + 5 P3):**
+  - Strict `ifs.good()`/`gcount()` verification in `parse_ir_file` (`F-11`).
+  - Iterative post-order DFS in `ternlog_synth` supporting 4,096-node chains without stack overflow (`F-12`).
+  - Strict `parse_u64` rejecting negative, signed, whitespace-prefixed, and overflowing CLI integers (`F-13`).
+  - Empty child-class and self-loop rejection in `solve_lowering_graph_maxsat` (`F-14`).
+  - `OSXSAVE` + `XGETBV(0)` XMM/YMM/ZMM gating for `-DPORTABLE=1` CPU detection (`F-15`).
+  - Runtime `__builtin_cpu_supports("gfni")`-guarded `target("gfni,sse2")` dispatch with scalar CT fallback (`F-16`).
+  - Checked flush/write return values across DIMACS/DRAT/LRAT exporters and header/report writers (`F-17`).
+  - `Op::INPUT` bounds validation and `/* ... */` block-comment stripping in `CtGate` (`F-18`).
+  - Per-sample Welch's `max_abs_t` update in `run_dudect_check` (`F-19`), integer overflow guards in `AlignedArena`/`FlatHammingAnnIndex` (`F-20`), `fn_name` identifier validation (`F-21`), `BINARY_TAG` arena overflow guard (`F-22`), and `bitblast_program` width/operand bounds checks (`F-23`).
+
 ## [1.1.0] — 2026-12-29 (`HN/Crypto Red-Team Hardened`)
 - **Live `dudect` on ALL 9/9 Kernels (Zero `n/a`):** Extended un-cropped interleaved Welch's t-test (`|t| < 4.5`, fixed class A vs random class B, 2,048 samples/class) directly into the compiled native benchmark binaries for all 6 vectorized AVX-512/GFNI/VPOPCNTDQ kernels in addition to the 3 scalar kernels. All 9/9 kernels report real `final_abs_t`, `max_abs_t`, and honest verdicts (`PASS_NO_STATISTICAL_LEAK` on 9/9).
 - **Custom External Kernel IR Input (`--ir <file.ir>`):** Added zero-dependency parser (`include/ir_parser.hpp`, `src/ir_parser.cpp`) with strict syntax/arity/range checks, safe kernel name validation, and 3-color DFS cycle detection. Runs the full pipeline (E-Graph -> RC2 MaxSAT -> `VPTERNLOGQ` discovery -> Octal CT/Zen-4 gate -> certified CDCL DRAT/LRAT miter) and emits `results/best_<name>.hpp`, `results/<name>_report.json`, and `results/proofs/<name>*.{drat,lrat}`. Added `examples/custom_keccak_chi3.ir` (`0xD2`) and `examples/custom_xor3_mix.ir` (`0x96`).

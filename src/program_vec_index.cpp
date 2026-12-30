@@ -5,7 +5,9 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -268,7 +270,7 @@ void FlatHammingAnnIndex::query_top_k(
     TopKScratch& scratch) const noexcept {
     scratch.reset(k);
     const std::size_t n = fps_.size();
-    if (n == 0U || k == 0U) return;
+    if (n == 0U || k == 0U || n > static_cast<std::size_t>(std::numeric_limits<uint32_t>::max())) return;
 
     const Fingerprint512* db = fps_.data();
 #if RUDRA_HAVE_RUNTIME_SIMD
@@ -294,6 +296,9 @@ void FlatHammingAnnIndex::query_batch_parallel(
     uint32_t threads,
     std::vector<AnnMatch>& out_matches) const {
     const std::size_t eff_k = std::min<std::size_t>(k, std::min<std::size_t>(TopKScratch::kMaxStackK, fps_.size()));
+    if (eff_k > 0U && num_queries > std::numeric_limits<std::size_t>::max() / eff_k) {
+        throw std::overflow_error("FlatHammingAnnIndex::query_batch_parallel size overflow");
+    }
     out_matches.assign(num_queries * eff_k, AnnMatch{});
     if (num_queries == 0U || eff_k == 0U) return;
 

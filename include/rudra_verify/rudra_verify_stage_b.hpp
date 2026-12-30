@@ -435,8 +435,8 @@ public:
         auto chk = rudra::sat_apex::DratProofChecker::verify(cnf, proof);
         if (!chk.verified) return false;
         out_steps = proof.size();
-        if (!cnf_path.empty()) rudra::sat_apex::DratProofChecker::export_dimacs_cnf(cnf, cnf_path);
-        if (!drat_path.empty()) rudra::sat_apex::DratProofChecker::export_drat_file(proof, drat_path);
+        if (!cnf_path.empty() && !rudra::sat_apex::DratProofChecker::export_dimacs_cnf(cnf, cnf_path)) return false;
+        if (!drat_path.empty() && !rudra::sat_apex::DratProofChecker::export_drat_file(proof, drat_path)) return false;
         std::vector<rudra::sat_apex::LratStep> lrat;
         std::string lerr;
         if (rudra::sat_apex::DratProofChecker::synthesize_and_verify_lrat(cnf, proof, lrat, lerr)) {
@@ -445,7 +445,9 @@ public:
                 std::string lp = (drat_path.size() >= 5 && drat_path.substr(drat_path.size() - 5) == ".drat")
                     ? (drat_path.substr(0, drat_path.size() - 5) + ".lrat")
                     : (drat_path + ".lrat");
-                rudra::sat_apex::DratProofChecker::export_lrat_file(lrat, lp);
+                if (!rudra::sat_apex::DratProofChecker::export_lrat_file(lrat, lp)) {
+                    out_lrat_verified = false;
+                }
             }
         }
         return true;
@@ -567,6 +569,10 @@ private:
     }
 
     uint32_t alloc_clause(const std::vector<uint32_t>& lits, bool learned, uint16_t lbd) {
+        constexpr std::size_t kMaxArena = static_cast<std::size_t>(BINARY_TAG - HDR_WORDS);
+        if (arena_.size() >= kMaxArena || lits.size() > (kMaxArena - arena_.size())) {
+            throw std::overflow_error("IncrementalCdclSolver clause arena exceeded BINARY_TAG limit");
+        }
         uint32_t cref = static_cast<uint32_t>(arena_.size());
         arena_.resize(cref + HDR_WORDS + lits.size());
         arena_[cref] = static_cast<uint32_t>(lits.size());

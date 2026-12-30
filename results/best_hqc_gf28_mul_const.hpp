@@ -21,17 +21,7 @@ inline uint64_t rotr64_ct(uint64_t x, unsigned r) noexcept {
     const unsigned s = r & 63U;
     return (s == 0U) ? x : ((x >> s) | (x << (64U - s)));
 }
-inline uint64_t gfni_affine_lanes_hw_or_ct(uint64_t x, uint64_t mat_le, uint64_t mat_hw, uint8_t c) noexcept {
-#if defined(__GFNI__) && (defined(__x86_64__) || defined(_M_X64))
-    (void)mat_le;
-    const __m128i vx = _mm_cvtsi64_si128(static_cast<long long>(x));
-    const __m128i vm = _mm_cvtsi64_si128(static_cast<long long>(mat_hw));
-    // Note: C++20 constant expression imm8=0 for linear GF(2^8) mul; c XORed per byte below if non-zero.
-    const __m128i res = _mm_gf2p8affine_epi64_epi8(vx, vm, 0);
-    const uint64_t y = static_cast<uint64_t>(_mm_cvtsi128_si64(res));
-    return (c == 0U) ? y : (y ^ (static_cast<uint64_t>(c) * 0x0101010101010101ULL));
-#else
-    (void)mat_hw;
+inline uint64_t gfni_affine_lanes_ct_fallback(uint64_t x, uint64_t mat_le, uint8_t c) noexcept {
     uint64_t out = 0ULL;
     for (unsigned lane = 0U; lane < 8U; ++lane) {
         const unsigned sh = lane * 8U;
@@ -47,6 +37,27 @@ inline uint64_t gfni_affine_lanes_hw_or_ct(uint64_t x, uint64_t mat_le, uint64_t
         out |= static_cast<uint64_t>(yb) << sh;
     }
     return out;
+}
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)
+__attribute__((target("gfni,sse2")))
+inline uint64_t gfni_affine_lanes_gfni_hw(uint64_t x, uint64_t mat_hw, uint8_t c) noexcept {
+    const __m128i vx = _mm_cvtsi64_si128(static_cast<long long>(x));
+    const __m128i vm = _mm_cvtsi64_si128(static_cast<long long>(mat_hw));
+    const __m128i res = _mm_gf2p8affine_epi64_epi8(vx, vm, 0);
+    const uint64_t y = static_cast<uint64_t>(_mm_cvtsi128_si64(res));
+    return (c == 0U) ? y : (y ^ (static_cast<uint64_t>(c) * 0x0101010101010101ULL));
+}
+#endif
+inline uint64_t gfni_affine_lanes_hw_or_ct(uint64_t x, uint64_t mat_le, uint64_t mat_hw, uint8_t c) noexcept {
+#if defined(__GFNI__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)
+    (void)mat_le;
+    return gfni_affine_lanes_gfni_hw(x, mat_hw, c);
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)
+    static const bool ok = __builtin_cpu_supports("gfni") && __builtin_cpu_supports("sse2");
+    return ok ? gfni_affine_lanes_gfni_hw(x, mat_hw, c) : gfni_affine_lanes_ct_fallback(x, mat_le, c);
+#else
+    (void)mat_hw;
+    return gfni_affine_lanes_ct_fallback(x, mat_le, c);
 #endif
 }
 

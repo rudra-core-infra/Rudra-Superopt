@@ -9,15 +9,23 @@
 #include "maxsat_extractor.hpp"
 #include "native_bench.hpp"
 #include "program_vec_index.hpp"
+#include "rudra_verify/rudra_sat_apex_engine.hpp"
 #include "search_oracle.hpp"
 #include "ternlog_synth.hpp"
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
+
+#if defined(__linux__) || defined(__unix__)
+#include <unistd.h>
+#endif
 
 using namespace rudra;
 
@@ -617,6 +625,487 @@ void test_v110_ir_parser_and_custom_pipeline() {
     check(!parse_ir_file("examples/does_not_exist_12345.ir").ok, "missing IR file must return error");
 }
 
+void test_batch1_fixes() {
+    // F-01: Real constant-time GF28_INV and CLMUL emission + refusal on unsupported ops.
+    {
+        Program p;
+        p.name = "f01_inv_clmul";
+        p.num_inputs = 2;
+        p.bit_width = 64;
+        const uint32_t x = p.add_input(0);
+        const uint32_t y = p.add_input(1);
+        Node n_inv;
+        n_inv.op = Op::GF28_INV;
+        n_inv.a = x;
+        const uint32_t inv_id = p.add_node(n_inv);
+        Node n_clm;
+        n_clm.op = Op::CLMUL;
+        n_clm.a = x;
+        n_clm.b = y;
+        const uint32_t clm_id = p.add_node(n_clm);
+        p.outputs = {inv_id, clm_id};
+
+        const std::string hdr = p.emit_cpp_header("rudra_f01_test", false);
+        check(!hdr.empty(), "F-01 header with GF28_INV and CLMUL must emit");
+        check(hdr.find("gf28_inv_lanes_ct(") != std::string::npos,
+              "F-01 header must emit gf28_inv_lanes_ct helper");
+        check(hdr.find("clmul64_lo_ct(") != std::string::npos,
+              "F-01 header must emit clmul64_lo_ct helper");
+        check(hdr.find("v2 = v0;") == std::string::npos,
+              "F-01 must not emit identity placeholder for GF28_INV");
+        check(hdr.find("v3 = v0 ^ v1;") == std::string::npos,
+              "F-01 must not emit XOR placeholder for CLMUL");
+
+#if defined(__linux__) || defined(__unix__)
+        char tmpl[] = "/tmp/rudra_f01_XXXXXX";
+        char* dptr = mkdtemp(tmpl);
+        check(dptr != nullptr, "F-01 mkdtemp must succeed");
+        const std::filesystem::path tmp_dir(dptr);
+        const std::filesystem::path hdr_file = tmp_dir / "f01.hpp";
+        const std::filesystem::path src_file = tmp_dir / "driver.cpp";
+        const std::filesystem::path bin_file = tmp_dir / "driver";
+        {
+            std::ofstream ofs(hdr_file, std::ios::binary | std::ios::trunc);
+            ofs << hdr;
+        }
+        {
+            std::ofstream ofs(src_file, std::ios::binary | std::ios::trunc);
+            ofs << "#include \"f01.hpp\"\n"
+                << "#include <array>\n"
+                << "#include <cstdint>\n"
+                << "#include <iostream>\n"
+                << "int main() {\n"
+                << "    const std::array<std::array<uint64_t, 2>, 5> vs = {{\n"
+                << "        {0ULL, 0ULL},\n"
+                << "        {1ULL, 0x13ULL},\n"
+                << "        {0x53ULL, 0xCAULL},\n"
+                << "        {0xFF00AA5512345678ULL, 0x87654321FEDCBA98ULL},\n"
+                << "        {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL}\n"
+                << "    }};\n"
+                << "    for (const auto& v : vs) {\n"
+                << "        const auto r = rudra_synth::rudra_f01_test(v);\n"
+                << "        std::cout << r[0] << ' ' << r[1] << '\\n';\n"
+                << "    }\n"
+                << "    return 0;\n"
+                << "}\n";
+        }
+        const std::string cmd =
+            "g++ -O2 -std=c++20 -Wall -Wextra -Werror \"" + src_file.string() +
+            "\" -o \"" + bin_file.string() + "\" && \"" + bin_file.string() + "\"";
+        FILE* pipe = popen(cmd.c_str(), "r");
+        check(pipe != nullptr, "F-01 popen compile+run");
+        std::string out_txt;
+        char buf[256];
+        while (fgets(buf, sizeof(buf), pipe) != nullptr) {
+            out_txt += buf;
+        }
+        const int rc = pclose(pipe);
+        std::error_code rm_ec;
+        std::filesystem::remove_all(tmp_dir, rm_ec);
+        check(rc == 0, "F-01 emitted header must compile cleanly and run");
+        const std::array<std::array<uint64_t, 2>, 5> vs = {{
+            {0ULL, 0ULL},
+            {1ULL, 0x13ULL},
+            {0x53ULL, 0xCAULL},
+            {0xFF00AA5512345678ULL, 0x87654321FEDCBA98ULL},
+            {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL}
+        }};
+        std::istringstream iss(out_txt);
+        for (const auto& v : vs) {
+            uint64_t got0 = 0ULL;
+            uint64_t got1 = 0ULL;
+            check(static_cast<bool>(iss >> got0 >> got1), "F-01 emitted header output parse");
+            const std::vector<uint64_t> exp = p.eval_vec({v[0], v[1]});
+            check(got0 == exp[0], "F-01 GF28_INV emitted C++ must match Program::eval bit-for-bit");
+            check(got1 == exp[1], "F-01 CLMUL emitted C++ must match Program::eval bit-for-bit");
+        }
+#endif
+
+        Program bad;
+        bad.name = "f01_bad";
+        bad.num_inputs = 2;
+        bad.bit_width = 64;
+        const uint32_t bx = bad.add_input(0);
+        const uint32_t by = bad.add_input(1);
+        Node sb;
+        sb.op = Op::SECRET_BRANCH;
+        sb.a = bx;
+        sb.b = by;
+        bad.outputs = {bad.add_node(sb)};
+        check(bad.emit_cpp_header("rudra_f01_bad", false).empty(),
+              "F-01 emit_cpp_header must return empty string for unsupported/non-CT op");
+    }
+
+    // F-02: Stress EGraph rewrite/rebuild loops to trigger reallocations under ASan/UBSan.
+    {
+        Program p;
+        p.name = "f02_stress";
+        p.num_inputs = 4;
+        p.bit_width = 64;
+        const uint32_t a = p.add_input(0);
+        const uint32_t b = p.add_input(1);
+        const uint32_t c = p.add_input(2);
+        const uint32_t d = p.add_input(3);
+        uint32_t cur = a;
+        for (int k = 0; k < 40; ++k) {
+            Node n1; n1.op = Op::NOT; n1.a = cur;
+            const uint32_t nt = p.add_node(n1);
+            Node n2; n2.op = Op::AND; n2.a = nt; n2.b = (k % 2 == 0) ? b : c;
+            const uint32_t an = p.add_node(n2);
+            Node n3; n3.op = Op::XOR; n3.a = an; n3.b = (k % 3 == 0) ? d : b;
+            const uint32_t xr = p.add_node(n3);
+            Node n4; n4.op = Op::OR; n4.a = xr; n4.b = cur;
+            const uint32_t or_id = p.add_node(n4);
+            Node n5; n5.op = Op::NOT; n5.a = or_id;
+            const uint32_t n5_id = p.add_node(n5);
+            Node n6; n6.op = Op::NOT; n6.a = n5_id;
+            cur = p.add_node(n6);
+        }
+        p.outputs = {cur};
+        const EGraphResult opt = EGraph::optimize(p, 5U);
+        const std::vector<uint64_t> in = {0x1234ULL, 0xABCDULL, 0x55AAULL, 0xF0F0ULL};
+        check(opt.program.eval_vec(in)[0] == p.eval_vec(in)[0],
+              "F-02 EGraph stress optimization must preserve semantics cleanly");
+    }
+
+    // F-03: >512-node DAG in run_scep_vector_search must dynamically size AlignedArena.
+    {
+        Program p;
+        p.name = "f03_big_dag";
+        p.num_inputs = 2;
+        p.bit_width = 64;
+        uint32_t x = p.add_input(0);
+        const uint32_t y = p.add_input(1);
+        for (int k = 0; k < 650; ++k) {
+            Node n;
+            n.op = (k % 2 == 0) ? Op::XOR : Op::OR;
+            n.a = x;
+            n.b = y;
+            x = p.add_node(n);
+        }
+        p.outputs = {x};
+        check(p.nodes.size() > 512U, "F-03 test DAG must exceed old 512-node arena limit");
+        SearchConfig cfg;
+        cfg.iterations = 12U;
+        cfg.threads = 2U;
+        cfg.seed = 0xBADC0DEULL;
+        const SearchResult sr = run_scep_vector_search(p, cfg, detect_cpu_capabilities());
+        const std::vector<uint64_t> in = {0xDEADBEEFULL, 0x0123456789ABCDEFULL};
+        check(sr.best.eval_vec(in)[0] == p.eval_vec(in)[0],
+              "F-03 big DAG search must not overflow and must preserve output");
+    }
+
+    // F-04: prove_equivalence must reject mismatched bit_width or bit_width == 0.
+    {
+        Program p8;
+        p8.name = "f04_8";
+        p8.num_inputs = 1;
+        p8.bit_width = 8;
+        p8.outputs = {p8.add_input(0)};
+
+        Program p16 = p8;
+        p16.bit_width = 16;
+
+        Program p0 = p8;
+        p0.bit_width = 0;
+
+        const ProofResult mm = prove_equivalence(p8, p16);
+        check(mm.verdict == EquivVerdict::COUNTEREXAMPLE_FOUND && mm.method == "signature-mismatch",
+              "F-04 mismatched bit_width must return signature-mismatch COUNTEREXAMPLE_FOUND");
+        const ProofResult zbw = prove_equivalence(p0, p0);
+        check(zbw.verdict == EquivVerdict::COUNTEREXAMPLE_FOUND && zbw.method == "signature-mismatch",
+              "F-04 zero bit_width must return signature-mismatch COUNTEREXAMPLE_FOUND");
+    }
+
+    // F-05: Width-aware masking and shifts/rotates for bit_width < 64.
+    {
+        Program p;
+        p.name = "f05_w8";
+        p.num_inputs = 1;
+        p.bit_width = 8;
+        const uint32_t x = p.add_input(0);
+        Node n_not; n_not.op = Op::NOT; n_not.a = x;
+        const uint32_t nx = p.add_node(n_not);
+        Node n_shr; n_shr.op = Op::SHR; n_shr.a = nx; n_shr.imm = 4U;
+        const uint32_t shr_id = p.add_node(n_shr);
+        Node n_rol; n_rol.op = Op::ROL; n_rol.a = x; n_rol.imm = 10U; // 10 % 8 == 2
+        const uint32_t rol_id = p.add_node(n_rol);
+        Node n_ror; n_ror.op = Op::ROR; n_ror.a = x; n_ror.imm = 9U;  // 9 % 8 == 1
+        const uint32_t ror_id = p.add_node(n_ror);
+        Node n_shl_ov; n_shl_ov.op = Op::SHL; n_shl_ov.a = x; n_shl_ov.imm = 8U;
+        const uint32_t shl_ov = p.add_node(n_shl_ov);
+        p.outputs = {shr_id, rol_id, ror_id, shl_ov};
+
+        const std::vector<uint64_t> out = p.eval_vec({0xFFFF01ULL}); // masked to 0x01
+        check(out[0] == 0x0FU, "F-05 8-bit SHR(NOT(0x01), 4) must be 0x0F");
+        check(out[1] == 0x04ULL, "F-05 8-bit ROL(0x01, 10) must be 0x04");
+        check(out[2] == 0x80ULL, "F-05 8-bit ROR(0x01, 9) must be 0x80");
+        check(out[3] == 0x00ULL, "F-05 8-bit SHL(0x01, 8) must be 0x00");
+
+        Program ref;
+        ref.name = "f05_w8_ref";
+        ref.num_inputs = 1;
+        ref.bit_width = 8;
+        const uint32_t rx = ref.add_input(0);
+        Node rn_not; rn_not.op = Op::NOT; rn_not.a = rx;
+        const uint32_t rnx = ref.add_node(rn_not);
+        Node rn_shr; rn_shr.op = Op::SHR; rn_shr.a = rnx; rn_shr.imm = 4U;
+        const uint32_t r_shr = ref.add_node(rn_shr);
+        Node rn_rol; rn_rol.op = Op::ROL; rn_rol.a = rx; rn_rol.imm = 2U;
+        const uint32_t r_rol = ref.add_node(rn_rol);
+        Node rn_ror; rn_ror.op = Op::ROR; rn_ror.a = rx; rn_ror.imm = 1U;
+        const uint32_t r_ror = ref.add_node(rn_ror);
+        const uint32_t r_zero = ref.add_const(0ULL);
+        ref.outputs = {r_shr, r_rol, r_ror, r_zero};
+        const ProofResult pr = prove_equivalence(p, ref);
+        check(pr.verdict == EquivVerdict::PROVEN_EQUIV_EXHAUSTIVE,
+              "F-05 8-bit rotate/shift semantics must prove exhaustive equivalence");
+    }
+
+    // F-07: solve_cnf_certified with nvars <= 0 and empty clause must not fake proof flags.
+    {
+        CnfFormula cnf;
+        cnf.num_vars = 0;
+        cnf.add_clause({});
+        const SatSolveResult sr = solve_cnf_certified(cnf, 1.0);
+        check(sr.status == SatStatus::UNSAT, "F-07 empty clause must be UNSAT");
+        check(!sr.drat_proof_generated && !sr.drat_proof_verified && !sr.lrat_proof_verified,
+              "F-07 trivial empty clause must not claim DRAT/LRAT verified");
+        check(sr.cert_status == "TRIVIAL_EMPTY_CLAUSE",
+              "F-07 cert_status must be TRIVIAL_EMPTY_CLAUSE");
+    }
+
+    // F-08: Multi-output MaxSAT extraction must include unmatched outputs in opt_tl.child_classes.
+    {
+        Program single;
+        single.name = "f08_single";
+        single.num_inputs = 3;
+        single.bit_width = 64;
+        const uint32_t sa = single.add_input(0);
+        const uint32_t sb = single.add_input(1);
+        const uint32_t sc = single.add_input(2);
+        Node s_andn; s_andn.op = Op::ANDNOT; s_andn.a = sb; s_andn.b = sc;
+        const uint32_t s_t = single.add_node(s_andn);
+        Node s_xor; s_xor.op = Op::XOR; s_xor.a = sa; s_xor.b = s_t;
+        single.outputs = {single.add_node(s_xor)};
+
+        Program multi = single;
+        multi.name = "f08_multi";
+        Node m_add; m_add.op = Op::ADD; m_add.a = sa; m_add.b = sb;
+        const uint32_t m_a = multi.add_node(m_add);
+        Node m_shl; m_shl.op = Op::SHL; m_shl.a = m_a; m_shl.imm = 3U;
+        multi.outputs.push_back(multi.add_node(m_shl));
+
+        const MaxSatExtractResult r_single = extract_program_maxsat_report(single, true);
+        const MaxSatExtractResult r_multi = extract_program_maxsat_report(multi, true);
+        check(r_multi.maxsat_optimal, "F-08 multi-output wide-SIMD MaxSAT report should remain optimal");
+        check(r_multi.maxsat_exact_cost > r_single.maxsat_exact_cost,
+              "F-08 multi-output wide-SIMD MaxSAT cost must include unmatched output");
+        const MaxSatExtractResult r_multi_scalar = extract_program_maxsat_report(multi, false);
+        check(r_multi_scalar.maxsat_optimal, "F-08 multi-output scalar MaxSAT report should remain optimal");
+    }
+
+    // F-10: EGraph::extract must fall back to orig_meta.compact_dce() on missing/cyclic eclass.
+    {
+        Program orig;
+        orig.name = "f10_orig";
+        orig.num_inputs = 1;
+        orig.bit_width = 64;
+        orig.outputs = {orig.add_const(0x12345678ULL)};
+
+        EGraph eg;
+        const Program fb_oob = eg.extract(orig, {999U});
+        check(fb_oob.eval_vec({0ULL})[0] == 0x12345678ULL,
+              "F-10 out-of-range root eclass must fall back to orig_meta");
+
+        ENode n0; n0.op = Op::NOT; n0.children = {0U, 0U, 0U};
+        const uint32_t cyc = eg.add(n0);
+        const Program fb_cyc = eg.extract(orig, {cyc});
+        check(fb_cyc.eval_vec({0ULL})[0] == 0x12345678ULL,
+              "F-10 cyclic e-node with no base case must fall back to orig_meta");
+    }
+}
+
+void test_batch2_fixes() {
+    // F-11: parse_ir_file cleanly rejects missing path / directory read error.
+    {
+        check(!parse_ir_file("examples/nonexistent_f11.ir").ok,
+              "F-11 nonexistent IR file must fail cleanly");
+        check(!parse_ir_file("examples").ok,
+              "F-11 directory path must fail cleanly on read/size check");
+    }
+
+    // F-12: Deep 4096-node pure-bitwise chain in ternlog_synth (no stack overflow).
+    {
+        Program deep;
+        deep.name = "f12_deep_4096";
+        deep.num_inputs = 1;
+        deep.bit_width = 64;
+        uint32_t cur = deep.add_input(0);
+        // 4096 NOT gates in a single linear chain (even count => identity).
+        for (int k = 0; k < 4096; ++k) {
+            Node nt;
+            nt.op = Op::NOT;
+            nt.a = cur;
+            cur = deep.add_node(nt);
+        }
+        deep.outputs = {cur};
+        const ProofResult pr_tl = verify_ternlog_sat_miter(deep, cur, {0U, 0U, 0U}, 0xF0U);
+        check(pr_tl.verdict == EquivVerdict::PROVEN_EQUIV_SAT_UNSAT,
+              "F-12 4096-node bitwise chain SAT miter must run iteratively without stack overflow");
+        TernlogMatch tm;
+        const bool ok_tl = synthesize_ternlog_from_subdag(deep, cur, 0U, tm, 2U);
+        check(ok_tl && tm.ops_collapsed == 4096U && tm.imm8 == 0xF0U,
+              "F-12 4096-node NOT chain must synthesize imm8=0xF0 without stack overflow");
+    }
+
+    // F-14: MaxSAT lowering graph must reject empty referenced e-classes and self-loops.
+    {
+        LoweringOption root_empty_ref;
+        root_empty_ref.class_id = 1U;
+        root_empty_ref.cost = 2U;
+        root_empty_ref.child_classes = {0U}; // class 0 has NO options!
+        const MaxSatExtractResult r_empty = solve_lowering_graph_maxsat({root_empty_ref}, 2U, 1U, 10ULL);
+        check(r_empty.hard_infeasible && !r_empty.maxsat_optimal,
+              "F-14 empty referenced child e-class must set hard_infeasible");
+
+        LoweringOption self_loop;
+        self_loop.class_id = 0U;
+        self_loop.cost = 1U;
+        self_loop.child_classes = {0U};
+        const MaxSatExtractResult r_loop = solve_lowering_graph_maxsat({self_loop}, 1U, 0U, 10ULL);
+        check(r_loop.hard_infeasible && !r_loop.maxsat_optimal,
+              "F-14 self-loop in lowering graph must set hard_infeasible");
+    }
+
+    // F-16: Program::emit_cpp_header emits target("gfni,sse2") fast path with cached runtime dispatch.
+    {
+        const KernelSpec hqc = make_kernel("hqc_gf28_mul_const");
+        const EGraphResult opt = EGraph::optimize(hqc.ir, 6U);
+        const std::string hdr = opt.program.emit_cpp_header("rudra_f16_gfni", true);
+        check(hdr.find("target(\"gfni,sse2\")") != std::string::npos,
+              "F-16 emitted GFNI header must use target(\"gfni,sse2\")");
+        check(hdr.find("__builtin_cpu_supports(\"gfni\")") != std::string::npos,
+              "F-16 emitted GFNI header must guard dispatch with __builtin_cpu_supports(\"gfni\")");
+        check(hdr.find("gfni_affine_lanes_ct_fallback(") != std::string::npos,
+              "F-16 emitted GFNI header must include pure scalar CT fallback");
+    }
+
+    // F-17: DRAT / DIMACS / LRAT exporters must return false on unwriteable paths.
+    {
+        rudra::sat_apex::CnfFormula empty_cnf;
+        empty_cnf.num_vars = 1;
+        check(!rudra::sat_apex::DratProofChecker::export_dimacs_cnf(empty_cnf, "/nonexistent_rudra_dir_xyz/a.cnf"),
+              "F-17 export_dimacs_cnf must return false on write failure");
+        check(!rudra::sat_apex::DratProofChecker::export_drat_file({}, "/nonexistent_rudra_dir_xyz/a.drat"),
+              "F-17 export_drat_file must return false on write failure");
+        check(!rudra::sat_apex::DratProofChecker::export_lrat_file({}, "/nonexistent_rudra_dir_xyz/a.lrat"),
+              "F-17 export_lrat_file must return false on write failure");
+    }
+
+    // F-18: CtGate rejects out-of-range Op::INPUT and skips /* ... */ block comments properly.
+    {
+        Program bad_in;
+        bad_in.name = "f18_bad_in";
+        bad_in.num_inputs = 2;
+        bad_in.bit_width = 64;
+        Node n_in;
+        n_in.op = Op::INPUT;
+        n_in.aux = 2; // out of range (valid: 0..1)
+        bad_in.outputs = {bad_in.add_node(n_in)};
+        check(!CtGate::verify_ir(bad_in).passed,
+              "F-18 CtGate::verify_ir must reject Op::INPUT with aux >= num_inputs");
+
+        const std::string benign_comments =
+            "/* vpcompressw vpcompressd */\n"
+            "/* multi-line\n"
+            "   _mm512_mask_compressstoreu_epi32\n"
+            "*/\n"
+            "// vpcompressw\n"
+            "int ok() { return 0; }\n";
+        check(CtGate::verify_emitted_source(benign_comments).passed,
+              "F-18 CtGate::verify_emitted_source must ignore /* ... */ block comments");
+
+        const std::string sneaky_code = "/* safe */ _mm512_mask_compressstoreu_epi16(p, m, v);\n";
+        check(!CtGate::verify_emitted_source(sneaky_code).passed,
+              "F-18 CtGate::verify_emitted_source must still catch trap token after closing */");
+    }
+
+    // F-20: Overflow guards in AlignedArena and FlatHammingAnnIndex::query_batch_parallel.
+    {
+        bool arena_threw = false;
+        try {
+            AlignedArena bad_arena(std::numeric_limits<std::size_t>::max() - 10U);
+            (void)bad_arena.used();
+        } catch (const std::bad_alloc&) {
+            arena_threw = true;
+        }
+        check(arena_threw, "F-20 AlignedArena must throw std::bad_alloc on capacity + 63 overflow");
+
+        FlatHammingAnnIndex idx(4U);
+        idx.resize(4U);
+        std::vector<AnnMatch> out;
+        bool ann_threw = false;
+        try {
+            const Fingerprint512 q{};
+            idx.query_batch_parallel(&q, std::numeric_limits<std::size_t>::max() / 2U, 4U,
+                                     PopcntBackend::SCALAR_FALLBACK, 1U, out);
+        } catch (const std::overflow_error&) {
+            ann_threw = true;
+        }
+        check(ann_threw, "F-20 query_batch_parallel must throw std::overflow_error on num_queries * eff_k overflow");
+    }
+
+    // F-21: Program::emit_cpp_header rejects invalid C++ identifier fn_name values.
+    {
+        Program simple;
+        simple.name = "f21_ok";
+        simple.num_inputs = 1;
+        simple.bit_width = 64;
+        simple.outputs = {simple.add_input(0)};
+        const char* bad_names[] = {"", "1abc", "bad;evil()", "foo bar", "a-b", "ns::fn"};
+        for (const char* bn : bad_names) {
+            check(simple.emit_cpp_header(bn, false).empty(),
+                  "F-21 emit_cpp_header must reject invalid fn_name identifier");
+        }
+        check(!simple.emit_cpp_header("_valid_fn_123", false).empty(),
+              "F-21 emit_cpp_header must accept valid C++ identifier fn_name");
+    }
+
+    // F-23: bitblast_program rejects width == 0 and out-of-range/forward operand refs cleanly.
+    {
+        Program bad_dag;
+        bad_dag.name = "f23_bad_dag";
+        bad_dag.num_inputs = 1;
+        bad_dag.bit_width = 64;
+        Node fwd;
+        fwd.op = Op::NOT;
+        fwd.a = 0U; // self-reference (>= i)
+        bad_dag.outputs = {bad_dag.add_node(fwd)};
+        const ProofResult pr_fwd = prove_equivalence(bad_dag, bad_dag);
+        check(pr_fwd.verdict == EquivVerdict::UNVERIFIED_BOUNDED || pr_fwd.verdict == EquivVerdict::COUNTEREXAMPLE_FOUND ||
+                  pr_fwd.method == "structural-identity",
+              "F-23 malformed DAG must not crash or trigger UB");
+
+        Program bad_dag2;
+        bad_dag2.name = "f23_bad_dag2";
+        bad_dag2.num_inputs = 1;
+        bad_dag2.bit_width = 64;
+        Node c0;
+        c0.op = Op::CONST;
+        c0.imm = 0ULL;
+        const uint32_t id0 = bad_dag2.add_node(c0);
+        Node fwd2;
+        fwd2.op = Op::NOT;
+        fwd2.a = 1U; // self-reference (not structurally identical to bad_dag)
+        (void)id0;
+        bad_dag2.outputs = {bad_dag2.add_node(fwd2)};
+        const ProofResult pr_diff = prove_equivalence(bad_dag, bad_dag2);
+        check(pr_diff.verdict == EquivVerdict::UNVERIFIED_BOUNDED || pr_diff.verdict == EquivVerdict::COUNTEREXAMPLE_FOUND,
+              "F-23 non-identical malformed DAGs must fail cleanly without UB");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -633,8 +1122,10 @@ int main() {
         test_v04_certified_drat_maxsat_ascon();
         test_v05_bitstrata_ann();
         test_v110_ir_parser_and_custom_pipeline();
+        test_batch1_fixes();
+        test_batch2_fixes();
         test_determinism_1t_2t_8t();
-        std::cout << "[PASS] All " << g_checks << " Rudra-Superopt v1.1.0 sanitizer checks succeeded.\n";
+        std::cout << "[PASS] All " << g_checks << " Rudra-Superopt v1.2.0 sanitizer checks succeeded.\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "[FAIL] " << ex.what() << "\n";

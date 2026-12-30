@@ -380,7 +380,11 @@ SearchResult run_scep_vector_search(
 
     auto worker_fn = [&]() {
         std::atomic_ref<uint32_t> next_chunk(next_chunk_storage);
-        AlignedArena arena(64U * 1024U);
+        const std::size_t scratch_n = std::max<std::size_t>(512U, res.baseline.nodes.size() + 64U);
+        const std::size_t out_n = std::max<std::size_t>(res.baseline.outputs.size(), 16U);
+        const std::size_t arena_bytes = std::max<std::size_t>(
+            64U * 1024U, (scratch_n * 2U + out_n * 2U) * sizeof(uint64_t) + 1024U);
+        AlignedArena arena(arena_bytes);
 
         while (true) {
             const uint32_t cid = next_chunk.fetch_add(1U, std::memory_order_relaxed);
@@ -394,12 +398,13 @@ SearchResult run_scep_vector_search(
             ProgramVecIndex local_archive(backend, 64U);
 
             arena.reset();
-            const std::size_t scratch_n = 512U;
-            const std::size_t out_n = std::max<std::size_t>(res.baseline.outputs.size(), 16U);
             uint64_t* eval_ref = arena.alloc_array<uint64_t>(scratch_n);
             uint64_t* eval_cand = arena.alloc_array<uint64_t>(scratch_n);
             uint64_t* out_ref = arena.alloc_array<uint64_t>(out_n);
             uint64_t* out_cand = arena.alloc_array<uint64_t>(out_n);
+            if (!eval_ref || !eval_cand || !out_ref || !out_cand) {
+                break;
+            }
 
             // Seed local archive with baseline and Stage-1 e-graph candidate.
             Program cur = egraph_sched;

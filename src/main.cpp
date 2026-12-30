@@ -11,6 +11,8 @@
 #include "ternlog_synth.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -79,6 +81,7 @@ void write_native_bench_json(JsonWriter& jw, const NativeBenchReport& nb) {
     jw.kv_bool("executed", nb.executed);
     jw.kv_bool("equivalence_verified", nb.equivalence_verified);
     jw.kv_string("proof_method", nb.proof_method);
+    jw.kv_string("proof_scope", nb.proof_scope);
     jw.kv_string("cert_status", nb.cert_status);
     jw.kv_bool("drat_proof_verified", nb.drat_proof_verified);
     jw.kv_bool("lrat_proof_verified", nb.lrat_proof_verified);
@@ -341,7 +344,7 @@ void write_benchmarks_markdown(
     const AnnBenchReport& ann) {
     ensure_results_dir(path);
     std::ostringstream md;
-    md << "# BENCHMARKS.md — Rudra-Superopt v1.1.0 (`HN/Crypto Red-Team Hardened`)\n\n";
+    md << "# BENCHMARKS.md — Rudra-Superopt v1.2.0 (`HN/Crypto Red-Team Hardened`)\n\n";
     md << "> Research / Superoptimizer Engine — NOT FIPS-validated cryptographic software.\n\n";
     md << "## Environment\n";
     md << "- **CPU Vendor / Model:** `" << caps.vendor << "` / `" << caps.brand << "`\n";
@@ -376,8 +379,8 @@ void write_benchmarks_markdown(
        << ascon_proof.drat_steps << " | " << ascon_proof.lrat_steps << " | " << ascon_proof.states_or_clauses << " |\n\n";
 
     md << "## Full Head-to-Head Native Benchmark Suite (`g++ -O3 -march=native`, 9/9 Kernels with `dudect`)\n\n";
-    md << "| Kernel | Ref Cyc | Synth Cyc | Speedup | Winner | Insns (ref->syn) | Key Opcode | MaxSAT (g->opt) | Cert / Proof | DRAT/LRAT | dudect | Trap |\n";
-    md << "| --- | ---: | ---: | ---: | --- | --- | --- | --- | --- | --- | ---: | --- |\n";
+    md << "| Kernel | Ref Cyc | Synth Cyc | Speedup | Winner | Insns (ref->syn) | Key Opcode | MaxSAT (g->opt) | Cert / Proof | Scope | DRAT/LRAT | dudect | Trap |\n";
+    md << "| --- | ---: | ---: | ---: | --- | --- | --- | --- | --- | --- | --- | ---: | --- |\n";
     md << std::fixed << std::setprecision(3);
     for (const KernelRunBundle& b : bundles) {
         const NativeBenchReport& nb = b.native_bench;
@@ -390,20 +393,21 @@ void write_benchmarks_markdown(
            << nb.ref_insn_count << " -> " << nb.synth_insn_count
            << " | `" << (nb.key_simd_opcode.empty() ? "scalar/bmi" : nb.key_simd_opcode) << "` | "
            << b.maxsat.greedy_cost << "->" << b.maxsat.maxsat_exact_cost << (b.maxsat.maxsat_optimal ? "*" : "")
-           << " | `" << b.proof.cert_status << "` | " << dl << " | " << b.dudect.max_abs_t
+           << " | `" << b.proof.cert_status << "` | `" << nb.proof_scope << "` | " << dl << " | " << b.dudect.max_abs_t
            << " (" << (b.dudect.pass_no_leak ? "PASS" : "INCONC") << ") | "
            << (nb.objdump_zen4_trap_clean ? "PASS" : "FAIL") << " |\n";
     }
     for (const NativeBenchReport& nb : vec_reports) {
         const std::string dl = (nb.drat_proof_verified && nb.lrat_proof_verified)
             ? (std::to_string(nb.drat_steps) + "/" + std::to_string(nb.lrat_steps))
-            : (nb.cert_status == "EXHAUSTIVE_PER_LANE" ? "exh-lane" : "diff");
+            : (nb.cert_status == "SUBDAG_ONLY_UNSAT_PROVEN" ? "subdag"
+               : (nb.cert_status == "EXHAUSTIVE_PER_LANE" ? "exh-lane" : "diff"));
         md << "| `" << nb.kernel << "` | " << nb.native_ref_median_cycles
            << " | " << nb.native_synth_median_cycles
            << " | **" << nb.native_speedup_ratio << "x** | `" << nb.zero_ego_native_winner << "` | "
            << nb.ref_insn_count << " -> " << nb.synth_insn_count
            << " | `" << (nb.key_simd_opcode.empty() ? "scalar/bmi" : nb.key_simd_opcode) << "` | - | `"
-           << nb.cert_status << "` | " << dl << " | " << nb.dudect.max_abs_t
+           << nb.cert_status << "` | `" << nb.proof_scope << "` | " << dl << " | " << nb.dudect.max_abs_t
            << " (" << (nb.dudect.pass_no_leak ? "PASS" : "INCONC") << ") | "
            << (nb.objdump_zen4_trap_clean ? "PASS" : "FAIL") << " |\n";
     }
@@ -453,6 +457,9 @@ void write_benchmarks_markdown(
 
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     ofs << md.str();
+    if (!ofs.good()) {
+        std::cerr << "[IO ERROR] Failed to write Markdown benchmark report: " << path << "\n";
+    }
 }
 
 void write_sha256sums_file(const std::string& out_path, const std::vector<std::string>& files) {
@@ -467,6 +474,9 @@ void write_sha256sums_file(const std::string& out_path, const std::vector<std::s
     }
     std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
     ofs << oss.str();
+    if (!ofs.good()) {
+        std::cerr << "[IO ERROR] Failed to write SHA-256 manifest: " << out_path << "\n";
+    }
 }
 
 void print_bundle_summary(const KernelRunBundle& b) {
@@ -561,18 +571,37 @@ KernelRunBundle run_single_kernel(
     }
 
     const std::string fn_name = "rudra_" + bundle.spec.id;
-    const std::string cpp_hdr = bundle.search.best.emit_cpp_header(fn_name, bundle.spec.supports_gfni);
-    bundle.emitted_ct = CtGate::verify_emitted_source(cpp_hdr);
-
-    bundle.header_path = "results/best_" + bundle.spec.id + ".hpp";
-    ensure_results_dir(bundle.header_path);
-    {
-        std::ofstream ofs(bundle.header_path, std::ios::binary | std::ios::trunc);
-        ofs << cpp_hdr;
+    const bool proof_counterexample = (bundle.proof.verdict == EquivVerdict::COUNTEREXAMPLE_FOUND);
+    const std::string cpp_hdr = proof_counterexample
+        ? std::string()
+        : bundle.search.best.emit_cpp_header(fn_name, bundle.spec.supports_gfni);
+    if (!cpp_hdr.empty()) {
+        bundle.emitted_ct = CtGate::verify_emitted_source(cpp_hdr);
+        bundle.header_path = "results/best_" + bundle.spec.id + ".hpp";
+        ensure_results_dir(bundle.header_path);
+        bool write_ok = false;
+        {
+            std::ofstream ofs(bundle.header_path, std::ios::binary | std::ios::trunc);
+            ofs << cpp_hdr;
+            write_ok = ofs.good();
+        }
+        if (write_ok) {
+            bundle.header_sha256 = sha256_file_hex(bundle.header_path);
+        } else {
+            std::cerr << "[IO ERROR] Failed to write header: " << bundle.header_path << "\n";
+            bundle.emitted_ct.passed = false;
+            bundle.header_path.clear();
+            bundle.header_sha256.clear();
+        }
+    } else {
+        bundle.emitted_ct = CtGateReport{};
+        bundle.emitted_ct.passed = false;
+        bundle.header_path.clear();
+        bundle.header_sha256.clear();
     }
-    bundle.header_sha256 = sha256_file_hex(bundle.header_path);
 
     bundle.native_bench = run_native_benchmark(bundle.spec.id, bundle.header_path, caps, opts.pin_core);
+    bundle.native_bench.proof_scope = "full_kernel";
     bundle.native_bench.header_sha256 = bundle.header_sha256;
     bundle.native_bench.drat_proof_verified = bundle.proof.drat_proof_verified;
     bundle.native_bench.lrat_proof_verified = bundle.proof.lrat_proof_verified;
@@ -597,13 +626,13 @@ KernelRunBundle run_single_kernel(
 }
 
 bool run_self_audit(const CpuCapabilities& caps, const CliOptions& opts, bool write_json) {
-    std::cout << "\n=== Rudra-Superopt v1.1.0 Self-Audit & Determinism Check (1T == 2T == 8T) ===\n";
+    std::cout << "\n=== Rudra-Superopt v1.2.0 Self-Audit & Determinism Check (1T == 2T == 8T) ===\n";
     bool all_ok = true;
     const auto kernels = list_builtin_kernels();
 
     JsonWriter jw(true);
     jw.begin_object();
-    jw.kv_string("engine", "Rudra-Superopt v1.1.0 (HN/Crypto Red-Team Hardened)");
+    jw.kv_string("engine", "Rudra-Superopt v1.2.0 (HN/Crypto Red-Team Hardened)");
     jw.kv_uint("seed", opts.seed);
     jw.kv_uint("iterations", opts.iters);
     jw.key("kernels");
@@ -691,7 +720,7 @@ bool run_full_suite(const CpuCapabilities& caps, const CliOptions& opts) {
     const auto kernels = list_builtin_kernels();
     JsonWriter jw(true);
     jw.begin_object();
-    jw.kv_string("engine", "Rudra-Superopt v1.1.0 (HN/Crypto Red-Team Hardened)");
+    jw.kv_string("engine", "Rudra-Superopt v1.2.0 (HN/Crypto Red-Team Hardened)");
     jw.kv_uint("seed", opts.seed);
     jw.kv_uint("iterations", opts.iters);
     jw.kv_uint("threads", opts.threads);
@@ -773,24 +802,27 @@ bool run_full_suite(const CpuCapabilities& caps, const CliOptions& opts) {
         NativeBenchReport vr = run_vector_benchmark_with_header(
             vname, caps, chi_tm.imm8, xor3_tm.imm8, opts.pin_core);
         if (vname == "keccak_chi_vec8") {
-            vr.drat_proof_verified = chi_tm.drat_proof_verified;
-            vr.lrat_proof_verified = chi_tm.lrat_proof_verified;
-            vr.drat_steps = chi_tm.drat_steps;
-            vr.lrat_steps = chi_tm.lrat_steps;
-            vr.cert_status = chi_tm.cert_status;
+            vr.proof_scope = "subdag_only_chi_row";
+            vr.drat_proof_verified = false;
+            vr.lrat_proof_verified = false;
+            vr.drat_steps = 0;
+            vr.lrat_steps = 0;
+            vr.cert_status = "SUBDAG_ONLY_UNSAT_PROVEN";
             vr.drat_path = chi_tm.drat_path;
             vr.lrat_path = chi_tm.lrat_path;
             vr.cnf_sha256 = chi_tm.cnf_sha256;
         } else if (vname == "hqc_gf28_rs_butterfly64") {
-            vr.drat_proof_verified = xor3_tm.drat_proof_verified;
-            vr.lrat_proof_verified = xor3_tm.lrat_proof_verified;
-            vr.drat_steps = xor3_tm.drat_steps;
-            vr.lrat_steps = xor3_tm.lrat_steps;
-            vr.cert_status = xor3_tm.cert_status;
+            vr.proof_scope = "subdag_only_xor3";
+            vr.drat_proof_verified = false;
+            vr.lrat_proof_verified = false;
+            vr.drat_steps = 0;
+            vr.lrat_steps = 0;
+            vr.cert_status = "SUBDAG_ONLY_UNSAT_PROVEN";
             vr.drat_path = xor3_tm.drat_path;
             vr.lrat_path = xor3_tm.lrat_path;
             vr.cnf_sha256 = xor3_tm.cnf_sha256;
         } else if (vname == "ascon_sbox_vec8") {
+            vr.proof_scope = "full_kernel";
             vr.drat_proof_verified = ascon_proof.drat_proof_verified;
             vr.lrat_proof_verified = ascon_proof.lrat_proof_verified;
             vr.drat_steps = ascon_proof.drat_steps;
@@ -799,6 +831,8 @@ bool run_full_suite(const CpuCapabilities& caps, const CliOptions& opts) {
             vr.drat_path = ascon_proof.drat_path;
             vr.lrat_path = ascon_proof.lrat_path;
             vr.cnf_sha256 = ascon_proof.cnf_sha256;
+        } else {
+            vr.proof_scope = "full_kernel";
         }
         sha_manifest.push_back(vr.emitted_header_path);
 
@@ -887,9 +921,11 @@ bool run_full_suite(const CpuCapabilities& caps, const CliOptions& opts) {
 
 bool parse_u64(const char* s, uint64_t& out) {
     if (!s || *s == '\0') return false;
+    if (*s == '-' || *s == '+' || std::isspace(static_cast<unsigned char>(*s))) return false;
+    errno = 0;
     char* end = nullptr;
     unsigned long long v = std::strtoull(s, &end, 0);
-    if (!end || *end != '\0') return false;
+    if (errno != 0 || !end || end == s || *end != '\0') return false;
     out = static_cast<uint64_t>(v);
     return true;
 }
@@ -942,22 +978,39 @@ bool run_custom_ir_pipeline(
     const DudectResult dudect = run_dudect_check(best, 2048ULL, opts.seed ^ 0xD0DEC7ULL, caps.has_rdtscp);
 
     const std::string fn_name = "rudra_" + orig.name;
-    std::string header_src = best.emit_cpp_header(fn_name, false);
-    if (!ternlogs.empty()) {
-        std::ostringstream note;
-        note << "// Auto-discovered VPTERNLOGQ imm8 = " << format_imm8_hex(ternlogs[0].imm8)
-             << " (ops_collapsed=" << ternlogs[0].ops_collapsed
-             << ", cert=" << ternlogs[0].cert_status << ")\n";
-        header_src = note.str() + header_src;
+    const bool proof_counterexample = (proof.verdict == EquivVerdict::COUNTEREXAMPLE_FOUND);
+    std::string header_src = proof_counterexample ? std::string() : best.emit_cpp_header(fn_name, false);
+    CtGateReport ct_emit{};
+    std::string header_path;
+    std::string header_sha;
+    if (!header_src.empty()) {
+        if (!ternlogs.empty()) {
+            std::ostringstream note;
+            note << "// Auto-discovered VPTERNLOGQ imm8 = " << format_imm8_hex(ternlogs[0].imm8)
+                 << " (ops_collapsed=" << ternlogs[0].ops_collapsed
+                 << ", cert=" << ternlogs[0].cert_status << ")\n";
+            header_src = note.str() + header_src;
+        }
+        ct_emit = CtGate::verify_emitted_source(header_src);
+        header_path = "results/best_" + orig.name + ".hpp";
+        ensure_results_dir(header_path);
+        bool write_ok = false;
+        {
+            std::ofstream ofs(header_path, std::ios::binary | std::ios::trunc);
+            ofs << header_src;
+            write_ok = ofs.good();
+        }
+        if (write_ok) {
+            header_sha = sha256_file_hex(header_path);
+        } else {
+            std::cerr << "[IO ERROR] Failed to write custom IR header: " << header_path << "\n";
+            ct_emit.passed = false;
+            header_path.clear();
+            header_sha.clear();
+        }
+    } else {
+        ct_emit.passed = false;
     }
-    const CtGateReport ct_emit = CtGate::verify_emitted_source(header_src);
-    const std::string header_path = "results/best_" + orig.name + ".hpp";
-    ensure_results_dir(header_path);
-    {
-        std::ofstream ofs(header_path, std::ios::binary | std::ios::trunc);
-        ofs << header_src;
-    }
-    const std::string header_sha = sha256_file_hex(header_path);
 
     const std::string report_path = opts.json_path.empty()
         ? ("results/" + orig.name + "_report.json")
@@ -966,7 +1019,7 @@ bool run_custom_ir_pipeline(
 
     JsonWriter jw(true);
     jw.begin_object();
-    jw.kv_string("engine", "Rudra-Superopt v1.1.0 (HN/Crypto Red-Team Hardened)");
+    jw.kv_string("engine", "Rudra-Superopt v1.2.0 (HN/Crypto Red-Team Hardened)");
     jw.kv_string("mode", "custom_ir");
     jw.kv_string("ir_path", ir_path);
     jw.kv_string("kernel", orig.name);
@@ -1128,7 +1181,7 @@ void run_interactive(const CpuCapabilities& caps) {
     CliOptions default_opts;
     while (true) {
         std::cout << "\n========================================================\n"
-                  << "  Rudra-Superopt v1.1.0 (HN/Crypto Red-Team Hardened)\n"
+                  << "  Rudra-Superopt v1.2.0 (HN/Crypto Red-Team Hardened)\n"
                   << "========================================================\n"
                   << "  [1] Inspect CPU SIMD Capabilities\n"
                   << "  [2] Run SCEP-Vector on hqc_gf28_mul_const\n"

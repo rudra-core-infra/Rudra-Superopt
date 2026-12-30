@@ -904,8 +904,40 @@ NativeBenchReport run_native_benchmark(
         rep.active_isa_path = caps.has_avx2 ? "native-x86-64 (bmi1/bmi2/avx2)" : "native-x86-64";
     }
 
-    const std::string tmp_src = "/tmp/rudra_nbench_" + rep.kernel + ".cpp";
-    const std::string tmp_bin = "/tmp/rudra_nbench_" + rep.kernel;
+    struct TempDirGuard {
+        std::string path;
+        ~TempDirGuard() {
+            if (!path.empty()) {
+                std::error_code rm_ec;
+                std::filesystem::remove_all(path, rm_ec);
+            }
+        }
+    } tmp_guard;
+
+#if defined(__linux__) || defined(__unix__)
+    char tmpl[] = "/tmp/rudra_nbench_XXXXXX";
+    char* created_dir = mkdtemp(tmpl);
+    if (!created_dir) {
+        rep.error_note = "Failed to create temporary benchmark directory.";
+        return rep;
+    }
+    tmp_guard.path = created_dir;
+#else
+    {
+        std::error_code mk_ec;
+        const std::filesystem::path fallback_dir =
+            std::filesystem::temp_directory_path(mk_ec) /
+            ("rudra_nbench_" + rep.kernel + "_" + std::to_string(std::rand()));
+        if (mk_ec || !std::filesystem::create_directories(fallback_dir, mk_ec)) {
+            rep.error_note = "Failed to create temporary benchmark directory.";
+            return rep;
+        }
+        tmp_guard.path = fallback_dir.string();
+    }
+#endif
+
+    const std::string tmp_src = tmp_guard.path + "/bench.cpp";
+    const std::string tmp_bin = tmp_guard.path + "/bench";
     const std::string abs_hdr = synth_header_path.empty()
         ? std::string()
         : std::filesystem::absolute(synth_header_path).string();
@@ -917,6 +949,10 @@ NativeBenchReport run_native_benchmark(
             return rep;
         }
         ofs << build_native_bench_source(kernel_id, abs_hdr, caps, pin_core);
+        if (!ofs.good()) {
+            rep.error_note = "Failed to flush temporary native benchmark source.";
+            return rep;
+        }
     }
 
     std::vector<std::string> compile_args = {
@@ -937,8 +973,6 @@ NativeBenchReport run_native_benchmark(
     const ProcOutput comp = run_exec_capture(compile_args);
     if (comp.exit_code != 0) {
         rep.error_note = "Native compile failed: " + comp.stdout_text.substr(0, 240);
-        std::error_code ec;
-        std::filesystem::remove(tmp_src, ec);
         return rep;
     }
     rep.compiled = true;
@@ -953,9 +987,6 @@ NativeBenchReport run_native_benchmark(
     }
 
     const ProcOutput run = run_exec_capture({tmp_bin});
-    std::error_code ec;
-    std::filesystem::remove(tmp_src, ec);
-    std::filesystem::remove(tmp_bin, ec);
 
     if (run.exit_code != 0 && run.exit_code != 3) {
         rep.error_note = "Native benchmark execution failed: " + run.stdout_text.substr(0, 240);
@@ -1019,9 +1050,17 @@ NativeBenchReport run_vector_benchmark_with_header(
         std::error_code ec;
         std::filesystem::create_directories(p.parent_path(), ec);
     }
+    bool hdr_write_ok = false;
     {
         std::ofstream ofs(hdr_path, std::ios::binary | std::ios::trunc);
         ofs << hdr_src;
+        hdr_write_ok = ofs.good();
+    }
+    if (!hdr_write_ok) {
+        NativeBenchReport fail_rep;
+        fail_rep.kernel = std::string(kernel_id);
+        fail_rep.error_note = "Failed to write emitted vector header: " + hdr_path;
+        return fail_rep;
     }
     const CtGateReport ctg = CtGate::verify_emitted_source(hdr_src);
     NativeBenchReport rep = run_native_benchmark(kernel_id, hdr_path, caps, pin_core);

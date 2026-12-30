@@ -36,6 +36,16 @@ CtGateReport CtGate::verify_ir(const Program& p) {
             continue;
         }
 
+        if (nd.op == Op::INPUT && nd.aux >= p.num_inputs) {
+            rep.passed = false;
+            rep.violations.push_back({
+                CtViolationKind::INVALID_NODE_REF,
+                i,
+                "INPUT index out of bounds"
+            });
+            continue;
+        }
+
         switch (nd.op) {
             case Op::SECRET_BRANCH:
                 rep.passed = false;
@@ -118,18 +128,40 @@ CtGateReport CtGate::verify_emitted_source(std::string_view code) {
 
     std::size_t line_start = 0;
     uint32_t line_no = 0;
+    bool in_block_comment = false;
     while (line_start <= code.size()) {
         const std::size_t nl = code.find('\n', line_start);
         const std::size_t len = (nl == std::string_view::npos) ? (code.size() - line_start) : (nl - line_start);
-        std::string_view line = code.substr(line_start, len);
+        std::string_view raw_line = code.substr(line_start, len);
         ++line_no;
 
-        // Strip single-line comments before scanning.
-        const std::size_t comment = line.find("//");
-        if (comment != std::string_view::npos) {
-            line = line.substr(0, comment);
+        // Strip single-line (//...) and block (/*...*/) comments before scanning.
+        std::string clean_line;
+        clean_line.reserve(raw_line.size());
+        for (std::size_t i = 0; i < raw_line.size(); ++i) {
+            if (in_block_comment) {
+                if (raw_line[i] == '*' && i + 1 < raw_line.size() && raw_line[i + 1] == '/') {
+                    in_block_comment = false;
+                    ++i;
+                    clean_line.push_back(' ');
+                }
+                continue;
+            }
+            if (raw_line[i] == '/' && i + 1 < raw_line.size()) {
+                if (raw_line[i + 1] == '/') {
+                    break;
+                }
+                if (raw_line[i + 1] == '*') {
+                    in_block_comment = true;
+                    ++i;
+                    clean_line.push_back(' ');
+                    continue;
+                }
+            }
+            clean_line.push_back(raw_line[i]);
         }
 
+        const std::string_view line(clean_line);
         for (const auto& pat : forbidden) {
             if (line.find(pat.token) != std::string_view::npos) {
                 rep.passed = false;
