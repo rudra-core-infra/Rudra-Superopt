@@ -40,16 +40,18 @@ struct MaxSatExtractResult {
     std::string note;
 };
 
+struct HostProfile;
+
 // Extract exact minimum-cost realization of a saturated program via RC2 MaxSAT.
-// When `is_wide_simd` is false (scalar 64-bit kernels), applies Zen-4 GPR<->XMM
-// crossing penalty (+6 cycles) to XMM-only lowerings such as 1-lane VPTERNLOGQ,
-// keeping pure GPR `andn`+`xor` strictly cheaper while preserving SIMD lowering
-// for wide 512-bit ZMM kernels (`is_wide_simd == true`).
+// When `profile` is provided, its live-calibrated integer weights drive scalar ALU,
+// SIMD bitwise, GFNI/GF28, and GPR<->SIMD crossing penalties; otherwise canonical
+// defaults are used for deterministic self-audits.
 MaxSatExtractResult extract_program_maxsat_report(
     const Program& baseline,
     bool is_wide_simd,
     uint32_t egraph_iters = 6U,
-    double time_limit_sec = 5.0);
+    double time_limit_sec = 5.0,
+    const HostProfile* profile = nullptr);
 
 struct LoweringOption {
     uint32_t class_id = 0;

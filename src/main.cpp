@@ -7,6 +7,7 @@
 #include "kernels.hpp"
 #include "maxsat_extractor.hpp"
 #include "native_bench.hpp"
+#include "rudra/host_profile.hpp"
 #include "search_oracle.hpp"
 #include "ternlog_synth.hpp"
 
@@ -32,8 +33,10 @@ struct CliOptions {
     bool bench_ann = false;
     bool run_audit = false;
     bool show_cpu = false;
+    bool calibrate = false;
     std::string kernel_name;
     std::string ir_path;
+    std::string profile_path;
     uint32_t iters = 300U;
     uint32_t threads = 1U;
     uint64_t seed = 0x5CE92026ULL;
@@ -98,6 +101,14 @@ void write_native_bench_json(JsonWriter& jw, const NativeBenchReport& nb) {
     jw.kv_bool("used_rdtscp", nb.used_rdtscp);
     jw.kv_bool("objdump_available", nb.objdump_available);
     jw.kv_bool("objdump_zen4_trap_clean", nb.objdump_zen4_trap_clean);
+    jw.kv_string("disasm_tool", nb.disasm_tool);
+    jw.kv_string("doit_dit_subset_clean", nb.doit_dit_subset_clean);
+    jw.key("flagged_insns");
+    jw.begin_array();
+    for (const std::string& fi : nb.flagged_insns) {
+        jw.value_string(fi);
+    }
+    jw.end_array();
     jw.kv_string("compiler_cmd", nb.compiler_cmd);
     jw.kv_string("active_isa_path", nb.active_isa_path);
     if (!nb.key_simd_opcode.empty()) jw.kv_string("key_simd_opcode", nb.key_simd_opcode);
@@ -120,6 +131,23 @@ void write_native_bench_json(JsonWriter& jw, const NativeBenchReport& nb) {
     else jw.kv_null("emitted_header_path");
     if (!nb.error_note.empty()) jw.kv_string("error_note", nb.error_note);
     else jw.kv_null("error_note");
+    jw.end_object();
+}
+
+void write_host_profile_summary_json(JsonWriter& jw, const HostProfile& hp) {
+    jw.begin_object();
+    jw.kv_uint("schema_version", hp.schema_version);
+    jw.kv_string("arch", hp.arch);
+    jw.kv_string("os", hp.os);
+    jw.kv_string("profile_source", hp.profile_source);
+    jw.kv_bool("calibrated", hp.calibrated);
+    jw.kv_uint("scalar_alu_cost", hp.scalar_alu_cost);
+    jw.kv_uint("simd_bitwise_cost", hp.simd_bitwise_cost);
+    jw.kv_uint("gpr_simd_cross_penalty", hp.gpr_simd_cross_penalty);
+    jw.kv_uint("gfni_or_gf28_cost", hp.gfni_or_gf28_cost);
+    jw.kv_uint("popcnt_simd_cost", hp.popcnt_simd_cost);
+    jw.kv_bool("trap_vpcompressw_detected", hp.trap_vpcompressw_detected);
+    jw.kv_double("raw_vpcompressw_ratio", hp.raw_vpcompressw_ratio, 4);
     jw.end_object();
 }
 
@@ -179,10 +207,15 @@ void print_ann_bench_summary(const AnnBenchReport& ann) {
               << std::setprecision(3) << ann.omp_speedup_vs_scalar << "x vs scalar 1T)\n";
     if (ann.mem_info_available) {
         std::cout << std::setprecision(2);
+#if defined(__APPLE__)
+        const char* mem_src = "mach_task_basic_info";
+#else
+        const char* mem_src = "/proc/self/status";
+#endif
         std::cout << "  Process Memory     : VmRSS=" << ann.vm_rss_mib
-                  << " MiB | VmHWM=" << ann.vm_hwm_mib << " MiB (/proc/self/status)\n";
+                  << " MiB | VmHWM=" << ann.vm_hwm_mib << " MiB (" << mem_src << ")\n";
     } else {
-        std::cout << "  Process Memory     : unavailable (non-Linux)\n";
+        std::cout << "  Process Memory     : unavailable\n";
     }
 }
 
@@ -207,6 +240,8 @@ void write_kernel_json_object(JsonWriter& jw, const KernelRunBundle& b, const Cp
 
     jw.key("host_cpu");
     jw.begin_object();
+    jw.kv_string("arch", caps.arch);
+    jw.kv_string("os", caps.os);
     jw.kv_string("vendor", caps.vendor);
     jw.kv_string("model", caps.brand);
     jw.kv_bool("avx2", caps.has_avx2);
@@ -214,6 +249,10 @@ void write_kernel_json_object(JsonWriter& jw, const KernelRunBundle& b, const Cp
     jw.kv_bool("gfni", caps.has_gfni);
     jw.kv_bool("vpclmulqdq", caps.has_vpclmulqdq);
     jw.kv_bool("vpopcntdq", caps.has_vpopcntdq);
+    jw.kv_bool("neon", caps.has_neon);
+    jw.kv_bool("sha3", caps.has_sha3);
+    jw.kv_bool("pmull", caps.has_pmull);
+    jw.kv_bool("dit", caps.has_dit);
     jw.kv_bool("rdtscp", caps.has_rdtscp);
     jw.kv_bool("is_zen4_like", caps.is_zen4_like);
     jw.end_object();
@@ -335,6 +374,7 @@ void write_kernel_json_object(JsonWriter& jw, const KernelRunBundle& b, const Cp
 void write_benchmarks_markdown(
     const std::string& path,
     const CpuCapabilities& caps,
+    const HostProfile& profile,
     const CliOptions& opts,
     const TernlogMatch& chi_tm,
     const TernlogMatch& xor3_tm,
@@ -344,9 +384,10 @@ void write_benchmarks_markdown(
     const AnnBenchReport& ann) {
     ensure_results_dir(path);
     std::ostringstream md;
-    md << "# BENCHMARKS.md — Rudra-Superopt v1.2.0 (`HN/Crypto Red-Team Hardened`)\n\n";
+    md << "# BENCHMARKS.md — Rudra-Superopt v1.3.0 (`Self-Calibrating Cross-ISA + DOIT/DIT`)\n\n";
     md << "> Research / Superoptimizer Engine — NOT FIPS-validated cryptographic software.\n\n";
     md << "## Environment\n";
+    md << "- **Arch / OS:** `" << caps.arch << "` / `" << caps.os << "`\n";
     md << "- **CPU Vendor / Model:** `" << caps.vendor << "` / `" << caps.brand << "`\n";
     md << "- **Active Popcnt Backend:** `" << caps.active_popcnt_backend << "`\n";
     md << "- **ISA Flags:** AVX2=" << (caps.has_avx2 ? "YES" : "NO")
@@ -356,15 +397,33 @@ void write_benchmarks_markdown(
        << ", GFNI=" << (caps.has_gfni ? "YES" : "NO")
        << ", VPCLMULQDQ=" << (caps.has_vpclmulqdq ? "YES" : "NO")
        << ", VPOPCNTDQ=" << (caps.has_vpopcntdq ? "YES" : "NO")
+       << ", NEON=" << (caps.has_neon ? "YES" : "NO")
+       << ", SHA3=" << (caps.has_sha3 ? "YES" : "NO")
+       << ", PMULL=" << (caps.has_pmull ? "YES" : "NO")
+       << ", DIT=" << (caps.has_dit ? "YES" : "NO")
        << ", RDTSCP=" << (caps.has_rdtscp ? "YES" : "NO")
        << ", Zen4-Class=" << (caps.is_zen4_like ? "YES" : "NO") << "\n";
 #if defined(__GNUC__) && !defined(__clang__)
     md << "- **Compiler:** `g++ " << __GNUC__ << "." << __GNUC_MINOR__ << "." << __GNUC_PATCHLEVEL__ << " -O3 -std=c++20 -march=native -pthread -fopenmp`\n";
+#elif defined(__clang__)
+    md << "- **Compiler:** `clang++ " << __clang_major__ << "." << __clang_minor__ << "." << __clang_patchlevel__ << " -O3 -std=c++20`\n";
 #else
-    md << "- **Compiler:** `C++20 -O3 -march=native -pthread -fopenmp`\n";
+    md << "- **Compiler:** `C++20 -O3`\n";
 #endif
     md << "- **Run Config:** seed `0x" << std::hex << opts.seed << std::dec
        << "`, iters `" << opts.iters << "`, threads `" << opts.threads << "`\n\n";
+
+    md << "## Host Calibration Profile (`" << profile.profile_source << "`)\n";
+    md << "| Scalar ALU | SIMD Bitwise | GPR<->SIMD Cross | GFNI/GF28 | Popcnt SIMD | `vpcompressw` Trap | Raw Ratio |\n";
+    md << "| ---: | ---: | ---: | ---: | ---: | --- | ---: |\n";
+    md << std::fixed << std::setprecision(2)
+       << "| " << profile.scalar_alu_cost
+       << " | " << profile.simd_bitwise_cost
+       << " | " << profile.gpr_simd_cross_penalty
+       << " | " << profile.gfni_or_gf28_cost
+       << " | " << profile.popcnt_simd_cost
+       << " | " << (profile.trap_vpcompressw_detected ? "DETECTED" : "NONE")
+       << " | " << profile.raw_vpcompressw_ratio << "x |\n\n";
 
     md << "## Automated `VPTERNLOGQ` Truth-Table Synthesis (Certified DRAT/LRAT)\n";
     md << "| Target Sub-DAG | Discovered `imm8` | 8/8 TT | Cert Status | DRAT Steps | LRAT Steps | Clauses |\n";
@@ -378,9 +437,9 @@ void write_benchmarks_markdown(
     md << "| Ascon 5-bit S-box (full 64b miter) | `0xD2` | PASS | `" << ascon_proof.cert_status << "` | "
        << ascon_proof.drat_steps << " | " << ascon_proof.lrat_steps << " | " << ascon_proof.states_or_clauses << " |\n\n";
 
-    md << "## Full Head-to-Head Native Benchmark Suite (`g++ -O3 -march=native`, 9/9 Kernels with `dudect`)\n\n";
-    md << "| Kernel | Ref Cyc | Synth Cyc | Speedup | Winner | Insns (ref->syn) | Key Opcode | MaxSAT (g->opt) | Cert / Proof | Scope | DRAT/LRAT | dudect | Trap |\n";
-    md << "| --- | ---: | ---: | ---: | --- | --- | --- | --- | --- | --- | --- | ---: | --- |\n";
+    md << "## Full Head-to-Head Native Benchmark Suite (`-O3`, 9/9 Kernels with `dudect` & DOIT/DIT Audit)\n\n";
+    md << "| Kernel | Ref Cyc | Synth Cyc | Speedup | Winner | Insns (ref->syn) | Key Opcode | MaxSAT (g->opt) | Cert / Proof | Scope | DRAT/LRAT | dudect | Disasm Tool | DOIT/DIT | Trap |\n";
+    md << "| --- | ---: | ---: | ---: | --- | --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- |\n";
     md << std::fixed << std::setprecision(3);
     for (const KernelRunBundle& b : bundles) {
         const NativeBenchReport& nb = b.native_bench;
@@ -394,7 +453,8 @@ void write_benchmarks_markdown(
            << " | `" << (nb.key_simd_opcode.empty() ? "scalar/bmi" : nb.key_simd_opcode) << "` | "
            << b.maxsat.greedy_cost << "->" << b.maxsat.maxsat_exact_cost << (b.maxsat.maxsat_optimal ? "*" : "")
            << " | `" << b.proof.cert_status << "` | `" << nb.proof_scope << "` | " << dl << " | " << b.dudect.max_abs_t
-           << " (" << (b.dudect.pass_no_leak ? "PASS" : "INCONC") << ") | "
+           << " (" << (b.dudect.pass_no_leak ? "PASS" : "INCONC") << ") | `"
+           << nb.disasm_tool << "` | " << nb.doit_dit_subset_clean << " | "
            << (nb.objdump_zen4_trap_clean ? "PASS" : "FAIL") << " |\n";
     }
     for (const NativeBenchReport& nb : vec_reports) {
@@ -408,7 +468,8 @@ void write_benchmarks_markdown(
            << nb.ref_insn_count << " -> " << nb.synth_insn_count
            << " | `" << (nb.key_simd_opcode.empty() ? "scalar/bmi" : nb.key_simd_opcode) << "` | - | `"
            << nb.cert_status << "` | `" << nb.proof_scope << "` | " << dl << " | " << nb.dudect.max_abs_t
-           << " (" << (nb.dudect.pass_no_leak ? "PASS" : "INCONC") << ") | "
+           << " (" << (nb.dudect.pass_no_leak ? "PASS" : "INCONC") << ") | `"
+           << nb.disasm_tool << "` | " << nb.doit_dit_subset_clean << " | "
            << (nb.objdump_zen4_trap_clean ? "PASS" : "FAIL") << " |\n";
     }
 
@@ -449,11 +510,12 @@ void write_benchmarks_markdown(
     md << "\n## Honest Notes & Integrity\n";
     md << "- `*` denotes `maxsat_optimal: true` proven by Option [2] `Rc2MaxSatEngine`.\n";
     md << "- Honest proof labels: `UNSAT_PROVEN` is emitted **only** when both `drat_proof_verified` and `lrat_proof_verified` are true; `EXHAUSTIVE_PER_LANE` denotes exhaustive `256 x 64` independent byte-lane verification; `DIFFERENTIAL` denotes bounded sampled verification.\n";
+    md << "- **DOIT/DIT Scope:** The disassembly auditor (`objdump` / `llvm-objdump` / `otool -tV`) audits the emitted kernel's instruction subset against the TCHES-2025 DOIT/DIT contract (flagging variable-latency integer division and Zen-4 direct-to-memory compress/expand traps). It does **not** claim kernel-mode x86 `IA32_UARCH_MISC_CTL` MSR control from userland. On ARM64, emitted headers provide an RAII `ScopedDitGuard` gated by runtime `FEAT_DIT` detection.\n";
     md << "- All 9/9 native kernels run live interleaved Welch's t-test `dudect` (fixed class A vs random class B, zero outlier cropping, strict threshold `|t| < 4.5`) directly on the compiled native binary (`PASS_NO_STATISTICAL_LEAK` vs `INCONCLUSIVE_JITTER_OR_LEAK`).\n";
     md << "- Custom external kernels can be analyzed end-to-end with `--ir examples/custom_keccak_chi3.ir` (E-Graph -> RC2 MaxSAT -> `VPTERNLOGQ` -> Octal CT/Zen-4 gate -> certified DRAT/LRAT miter).\n";
     md << "- SHA-256 digests for every emitted header (`results/best_*.hpp`) and proof certificate (`results/proofs/*.drat`, `*.lrat`) are recorded in `results/SHA256SUMS.txt`.\n";
     md << "- Zen-4 `alignas(128)` dual-cacheline padding is enabled on per-thread search accumulators (`1T == 2T == 8T` bit-exact).\n";
-    md << "- `objdump` Zen-4 audit confirms **0** `vpcompressw` / `vpcompressd` instructions across all compiled benchmark binaries.\n";
+    md << "- Disassembly audit confirms **0** `vpcompressw` / `vpcompressd` instructions across all compiled benchmark binaries.\n";
 
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     ofs << md.str();
@@ -508,10 +570,20 @@ void print_bundle_summary(const KernelRunBundle& b) {
                   << "x, winner=" << b.native_bench.zero_ego_native_winner
                   << ", isa=" << b.native_bench.active_isa_path << ")\n";
         if (b.native_bench.objdump_available) {
-            std::cout << "  Objdump Audit      : ref=" << b.native_bench.ref_insn_count
+            std::cout << "  Disasm Audit       : tool=" << b.native_bench.disasm_tool
+                      << " | ref=" << b.native_bench.ref_insn_count
                       << " synth=" << b.native_bench.synth_insn_count
                       << " insns | opcode=" << b.native_bench.key_simd_opcode
+                      << " | doit_dit=" << b.native_bench.doit_dit_subset_clean
                       << " | trap_clean=" << (b.native_bench.objdump_zen4_trap_clean ? "PASS" : "FAIL") << "\n";
+            if (!b.native_bench.flagged_insns.empty()) {
+                std::cout << "  Flagged Insns      : ";
+                for (std::size_t fi = 0; fi < b.native_bench.flagged_insns.size(); ++fi) {
+                    if (fi > 0) std::cout << ", ";
+                    std::cout << b.native_bench.flagged_insns[fi];
+                }
+                std::cout << "\n";
+            }
         }
     } else if (!b.native_bench.error_note.empty()) {
         std::cout << "  Native Bench (-O3) : UNAVAILABLE (" << b.native_bench.error_note << ")\n";
@@ -541,7 +613,8 @@ KernelRunBundle run_single_kernel(
     const CliOptions& opts,
     const CpuCapabilities& caps,
     bool write_individual_json,
-    bool allow_json_override = true) {
+    bool allow_json_override = true,
+    const HostProfile* profile = nullptr) {
     KernelRunBundle bundle;
     bundle.spec = make_kernel(kernel_name);
 
@@ -552,7 +625,7 @@ KernelRunBundle run_single_kernel(
     scfg.pin_core = opts.pin_core;
 
     bundle.search = run_scep_vector_search(bundle.spec.ir, scfg, caps);
-    bundle.maxsat = extract_program_maxsat_report(bundle.spec.ir, false, 6U, 5.0);
+    bundle.maxsat = extract_program_maxsat_report(bundle.spec.ir, false, 6U, 5.0, profile);
     bundle.proof = prove_equivalence(
         bundle.search.baseline, bundle.search.best, 200000ULL, 4096ULL,
         bundle.spec.id, "results/proofs");
@@ -625,16 +698,18 @@ KernelRunBundle run_single_kernel(
     return bundle;
 }
 
-bool run_self_audit(const CpuCapabilities& caps, const CliOptions& opts, bool write_json) {
-    std::cout << "\n=== Rudra-Superopt v1.2.0 Self-Audit & Determinism Check (1T == 2T == 8T) ===\n";
+bool run_self_audit(const CpuCapabilities& caps, const HostProfile& profile, const CliOptions& opts, bool write_json) {
+    std::cout << "\n=== Rudra-Superopt v1.3.0 Self-Audit & Determinism Check (1T == 2T == 8T) ===\n";
     bool all_ok = true;
     const auto kernels = list_builtin_kernels();
 
     JsonWriter jw(true);
     jw.begin_object();
-    jw.kv_string("engine", "Rudra-Superopt v1.2.0 (HN/Crypto Red-Team Hardened)");
+    jw.kv_string("engine", "Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)");
     jw.kv_uint("seed", opts.seed);
     jw.kv_uint("iterations", opts.iters);
+    jw.key("host_profile");
+    write_host_profile_summary_json(jw, profile);
     jw.key("kernels");
     jw.begin_array();
 
@@ -683,7 +758,7 @@ bool run_self_audit(const CpuCapabilities& caps, const CliOptions& opts, bool wr
     return all_ok;
 }
 
-bool run_full_suite(const CpuCapabilities& caps, const CliOptions& opts) {
+bool run_full_suite(const CpuCapabilities& caps, const HostProfile& profile, const CliOptions& opts) {
     // 1. Run Automated VPTERNLOGQ truth-table synthesizer with certified DRAT+LRAT proof exports.
     ensure_results_dir("results/proofs/placeholder");
     TernlogMatch chi_tm;
@@ -720,12 +795,14 @@ bool run_full_suite(const CpuCapabilities& caps, const CliOptions& opts) {
     const auto kernels = list_builtin_kernels();
     JsonWriter jw(true);
     jw.begin_object();
-    jw.kv_string("engine", "Rudra-Superopt v1.2.0 (HN/Crypto Red-Team Hardened)");
+    jw.kv_string("engine", "Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)");
     jw.kv_uint("seed", opts.seed);
     jw.kv_uint("iterations", opts.iters);
     jw.kv_uint("threads", opts.threads);
     jw.key("host_cpu");
     jw.begin_object();
+    jw.kv_string("arch", caps.arch);
+    jw.kv_string("os", caps.os);
     jw.kv_string("vendor", caps.vendor);
     jw.kv_string("model", caps.brand);
     jw.kv_bool("avx2", caps.has_avx2);
@@ -735,10 +812,16 @@ bool run_full_suite(const CpuCapabilities& caps, const CliOptions& opts) {
     jw.kv_bool("gfni", caps.has_gfni);
     jw.kv_bool("vpclmulqdq", caps.has_vpclmulqdq);
     jw.kv_bool("vpopcntdq", caps.has_vpopcntdq);
+    jw.kv_bool("neon", caps.has_neon);
+    jw.kv_bool("sha3", caps.has_sha3);
+    jw.kv_bool("pmull", caps.has_pmull);
+    jw.kv_bool("dit", caps.has_dit);
     jw.kv_bool("rdtscp", caps.has_rdtscp);
     jw.kv_bool("is_zen4_like", caps.is_zen4_like);
     jw.kv_string("active_popcnt_backend", caps.active_popcnt_backend);
     jw.end_object();
+    jw.key("host_profile");
+    write_host_profile_summary_json(jw, profile);
 
     jw.key("ternlog_synth");
     jw.begin_array();
@@ -777,7 +860,7 @@ bool run_full_suite(const CpuCapabilities& caps, const CliOptions& opts) {
     jw.key("results");
     jw.begin_array();
     for (const std::string& k : kernels) {
-        const KernelRunBundle b = run_single_kernel(k, opts, caps, true, false);
+        const KernelRunBundle b = run_single_kernel(k, opts, caps, true, false, &profile);
         print_bundle_summary(b);
         write_kernel_json_object(jw, b, caps);
         sha_manifest.push_back(b.header_path);
@@ -786,7 +869,8 @@ bool run_full_suite(const CpuCapabilities& caps, const CliOptions& opts) {
         if (!b.search.ct_report.passed || !b.emitted_ct.passed ||
             b.proof.verdict == EquivVerdict::COUNTEREXAMPLE_FOUND || !b.gfni_ref_matches ||
             (b.native_bench.executed && !b.native_bench.equivalence_verified) ||
-            !b.native_bench.objdump_zen4_trap_clean) {
+            !b.native_bench.objdump_zen4_trap_clean ||
+            b.native_bench.doit_dit_subset_clean == "FAIL") {
             all_proven_safe = false;
         }
         bundles.push_back(b);
@@ -847,10 +931,20 @@ bool run_full_suite(const CpuCapabilities& caps, const CliOptions& opts) {
                       << " (speedup=" << vr.native_speedup_ratio
                       << "x, winner=" << vr.zero_ego_native_winner << ")\n";
             if (vr.objdump_available) {
-                std::cout << "  Objdump Audit      : ref=" << vr.ref_insn_count
+                std::cout << "  Disasm Audit       : tool=" << vr.disasm_tool
+                          << " | ref=" << vr.ref_insn_count
                           << " synth=" << vr.synth_insn_count
                           << " insns | opcode=" << vr.key_simd_opcode
+                          << " | doit_dit=" << vr.doit_dit_subset_clean
                           << " | trap_clean=" << (vr.objdump_zen4_trap_clean ? "PASS" : "FAIL") << "\n";
+                if (!vr.flagged_insns.empty()) {
+                    std::cout << "  Flagged Insns      : ";
+                    for (std::size_t fi = 0; fi < vr.flagged_insns.size(); ++fi) {
+                        if (fi > 0) std::cout << ", ";
+                        std::cout << vr.flagged_insns[fi];
+                    }
+                    std::cout << "\n";
+                }
             }
             std::cout << "  dudect Welch t     : final=" << vr.dudect.final_abs_t
                       << " max=" << vr.dudect.max_abs_t
@@ -859,7 +953,8 @@ bool run_full_suite(const CpuCapabilities& caps, const CliOptions& opts) {
         } else {
             std::cout << "  Native Bench (-O3) : UNAVAILABLE (" << vr.error_note << ")\n";
         }
-        if ((vr.executed && !vr.equivalence_verified) || !vr.objdump_zen4_trap_clean) {
+        if ((vr.executed && !vr.equivalence_verified) || !vr.objdump_zen4_trap_clean ||
+            vr.doit_dit_subset_clean == "FAIL") {
             all_proven_safe = false;
         }
         const std::string vjson = "results/" + vname + "_report.json";
@@ -913,7 +1008,7 @@ bool run_full_suite(const CpuCapabilities& caps, const CliOptions& opts) {
 
     if (!opts.export_md_path.empty()) {
         write_benchmarks_markdown(
-            opts.export_md_path, caps, opts, chi_tm, xor3_tm, ascon_proof, bundles, vec_reports, ann);
+            opts.export_md_path, caps, profile, opts, chi_tm, xor3_tm, ascon_proof, bundles, vec_reports, ann);
         std::cout << "Exported Markdown table to " << opts.export_md_path << "\n";
     }
     return all_proven_safe;
@@ -933,7 +1028,8 @@ bool parse_u64(const char* s, uint64_t& out) {
 bool run_custom_ir_pipeline(
     const std::string& ir_path,
     const CliOptions& opts,
-    const CpuCapabilities& caps) {
+    const CpuCapabilities& caps,
+    const HostProfile* profile = nullptr) {
     const IrParseResult parsed = parse_ir_file(ir_path);
     if (!parsed.ok) {
         std::cerr << "[IR ERROR]";
@@ -949,12 +1045,12 @@ bool run_custom_ir_pipeline(
         return false;
     }
 
-    const EGraphResult eg = EGraph::optimize(orig, 6U);
+    const EGraphResult eg = EGraph::optimize(orig, 6U, profile);
     const Program& best = eg.program;
     const ProgramStats st_base = orig.compute_stats();
     const ProgramStats st_best = best.compute_stats();
 
-    const MaxSatExtractResult maxsat = extract_program_maxsat_report(orig, false, 6U, 5.0);
+    const MaxSatExtractResult maxsat = extract_program_maxsat_report(orig, false, 6U, 5.0, profile);
 
     ensure_results_dir("results/proofs/placeholder");
     const std::string proof_dir = "results/proofs";
@@ -1019,7 +1115,7 @@ bool run_custom_ir_pipeline(
 
     JsonWriter jw(true);
     jw.begin_object();
-    jw.kv_string("engine", "Rudra-Superopt v1.2.0 (HN/Crypto Red-Team Hardened)");
+    jw.kv_string("engine", "Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)");
     jw.kv_string("mode", "custom_ir");
     jw.kv_string("ir_path", ir_path);
     jw.kv_string("kernel", orig.name);
@@ -1148,8 +1244,10 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
         else if (arg == "--bench-ann") opts.bench_ann = true;
         else if (arg == "--audit") opts.run_audit = true;
         else if (arg == "--cpu") opts.show_cpu = true;
+        else if (arg == "--calibrate") opts.calibrate = true;
         else if (arg == "--kernel" && i + 1 < argc) opts.kernel_name = argv[++i];
         else if (arg == "--ir" && i + 1 < argc) opts.ir_path = argv[++i];
+        else if (arg == "--profile" && i + 1 < argc) opts.profile_path = argv[++i];
         else if (arg == "--iters" && i + 1 < argc) {
             uint64_t v = 0; if (!parse_u64(argv[++i], v)) return false;
             opts.iters = static_cast<uint32_t>(std::max<uint64_t>(1ULL, std::min<uint64_t>(v, 50000ULL)));
@@ -1165,7 +1263,8 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
         } else if (arg == "--json" && i + 1 < argc) opts.json_path = argv[++i];
         else if (arg == "--export-bench-md" && i + 1 < argc) opts.export_md_path = argv[++i];
         else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: rudra_superopt [--bench] [--bench-ann] [--kernel <name>] [--ir <file.ir>] [--iters <N>] "
+            std::cout << "Usage: rudra_superopt [--calibrate] [--profile <path>] [--bench] [--bench-ann] "
+                      << "[--kernel <name>] [--ir <file.ir>] [--iters <N>] "
                       << "[--threads <T>] [--seed <S>] [--pin <core>] [--json <path>] "
                       << "[--export-bench-md <path>] [--audit] [--cpu]\n";
             std::exit(0);
@@ -1179,10 +1278,11 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
 
 void run_interactive(const CpuCapabilities& caps) {
     CliOptions default_opts;
+    const HostProfile canon_profile = canonical_host_profile(caps);
     while (true) {
-        std::cout << "\n========================================================\n"
-                  << "  Rudra-Superopt v1.2.0 (HN/Crypto Red-Team Hardened)\n"
-                  << "========================================================\n"
+        std::cout << "\n===============================================================\n"
+                  << "  Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)\n"
+                  << "===============================================================\n"
                   << "  [1] Inspect CPU SIMD Capabilities\n"
                   << "  [2] Run SCEP-Vector on hqc_gf28_mul_const\n"
                   << "  [3] Run SCEP-Vector on keccak_chi_row64\n"
@@ -1190,21 +1290,31 @@ void run_interactive(const CpuCapabilities& caps) {
                   << "  [5] Run Full 9-Benchmark Suite + 50K ANN + DRAT/LRAT\n"
                   << "  [6] Run Self-Audit & Determinism Check (1T==2T==8T)\n"
                   << "  [7] Run Standalone 50K 512-bit Hamming ANN Benchmark\n"
+                  << "  [8] Calibrate Host Profile\n"
                   << "  [0] Exit\n"
                   << "Select option: ";
         std::string choice;
         if (!std::getline(std::cin, choice)) break;
         if (choice == "0") break;
         else if (choice == "1") std::cout << "\n" << format_cpu_report(caps);
-        else if (choice == "2") print_bundle_summary(run_single_kernel("hqc_gf28_mul_const", default_opts, caps, true));
-        else if (choice == "3") print_bundle_summary(run_single_kernel("keccak_chi_row64", default_opts, caps, true));
-        else if (choice == "4") print_bundle_summary(run_single_kernel("bit_permute_butterfly", default_opts, caps, true));
-        else if (choice == "5") (void)run_full_suite(caps, default_opts);
-        else if (choice == "6") (void)run_self_audit(caps, default_opts, true);
+        else if (choice == "2") print_bundle_summary(run_single_kernel("hqc_gf28_mul_const", default_opts, caps, true, true, &canon_profile));
+        else if (choice == "3") print_bundle_summary(run_single_kernel("keccak_chi_row64", default_opts, caps, true, true, &canon_profile));
+        else if (choice == "4") print_bundle_summary(run_single_kernel("bit_permute_butterfly", default_opts, caps, true, true, &canon_profile));
+        else if (choice == "5") {
+            const HostProfile live = calibrate_host_profile(caps);
+            (void)run_full_suite(caps, live, default_opts);
+        } else if (choice == "6") (void)run_self_audit(caps, canon_profile, default_opts, true);
         else if (choice == "7") {
             const AnnBenchReport ann = run_ann_50k_benchmark(caps, 4U, default_opts.seed);
             print_ann_bench_summary(ann);
-        } else std::cout << "Invalid choice. Enter 0-7.\n";
+        } else if (choice == "8") {
+            const HostProfile live = calibrate_host_profile(caps);
+            std::string err;
+            if (!write_host_profile_json(live, "results/host_profile.json", err)) {
+                std::cerr << "[PROFILE ERROR] " << err << "\n";
+            }
+            std::cout << "\n" << format_host_profile_summary(live);
+        } else std::cout << "Invalid choice. Enter 0-8.\n";
     }
 }
 
@@ -1220,11 +1330,38 @@ int main(int argc, char** argv) {
     CliOptions opts;
     if (!parse_args(argc, argv, opts)) return 1;
 
+    HostProfile active_profile = canonical_host_profile(caps);
+    bool profile_loaded = false;
+    if (!opts.profile_path.empty()) {
+        std::string err;
+        if (!load_host_profile_json(opts.profile_path, active_profile, err)) {
+            std::cerr << "[PROFILE ERROR] " << err << "\n";
+            return 1;
+        }
+        profile_loaded = true;
+    }
+
+    if (opts.calibrate) {
+        const HostProfile live = calibrate_host_profile(caps);
+        const std::string out_path = opts.json_path.empty() ? "results/host_profile.json" : opts.json_path;
+        ensure_results_dir(out_path);
+        std::string err;
+        if (!write_host_profile_json(live, out_path, err)) {
+            std::cerr << "[PROFILE ERROR] " << err << "\n";
+            return 1;
+        }
+        std::cout << format_host_profile_summary(live);
+        std::cout << "  Saved Profile JSON : " << out_path << "\n";
+        return 0;
+    }
+
     if (opts.show_cpu) {
         if (!opts.json_path.empty()) {
             ensure_results_dir(opts.json_path);
             JsonWriter jw(true);
             jw.begin_object();
+            jw.kv_string("arch", caps.arch);
+            jw.kv_string("os", caps.os);
             jw.kv_string("vendor", caps.vendor);
             jw.kv_string("model", caps.brand);
             jw.kv_bool("avx2", caps.has_avx2);
@@ -1234,6 +1371,10 @@ int main(int argc, char** argv) {
             jw.kv_bool("gfni", caps.has_gfni);
             jw.kv_bool("vpclmulqdq", caps.has_vpclmulqdq);
             jw.kv_bool("vpopcntdq", caps.has_vpopcntdq);
+            jw.kv_bool("neon", caps.has_neon);
+            jw.kv_bool("sha3", caps.has_sha3);
+            jw.kv_bool("pmull", caps.has_pmull);
+            jw.kv_bool("dit", caps.has_dit);
             jw.kv_bool("rdtscp", caps.has_rdtscp);
             jw.kv_bool("is_zen4_like", caps.is_zen4_like);
             jw.kv_string("active_popcnt_backend", caps.active_popcnt_backend);
@@ -1245,7 +1386,7 @@ int main(int argc, char** argv) {
     }
 
     if (opts.run_audit) {
-        const bool ok = run_self_audit(caps, opts, true);
+        const bool ok = run_self_audit(caps, active_profile, opts, true);
         return ok ? 0 : 2;
     }
 
@@ -1262,12 +1403,21 @@ int main(int argc, char** argv) {
     }
 
     if (opts.bench_suite) {
-        const bool ok = run_full_suite(caps, opts);
+        if (!profile_loaded) {
+            active_profile = calibrate_host_profile(caps);
+            ensure_results_dir("results/host_profile.json");
+            std::string err;
+            if (!write_host_profile_json(active_profile, "results/host_profile.json", err)) {
+                std::cerr << "[PROFILE WARN] " << err << "\n";
+            }
+            std::cout << format_host_profile_summary(active_profile) << "\n";
+        }
+        const bool ok = run_full_suite(caps, active_profile, opts);
         return ok ? 0 : 2;
     }
 
     if (!opts.ir_path.empty()) {
-        const bool ok = run_custom_ir_pipeline(opts.ir_path, opts, caps);
+        const bool ok = run_custom_ir_pipeline(opts.ir_path, opts, caps, &active_profile);
         return ok ? 0 : 1;
     }
 
@@ -1287,19 +1437,23 @@ int main(int argc, char** argv) {
                 std::cout << "Kernel: " << vr.kernel << " | speedup=" << vr.native_speedup_ratio
                           << "x | winner=" << vr.zero_ego_native_winner
                           << " | opcode=" << vr.key_simd_opcode
+                          << " | disasm=" << vr.disasm_tool
+                          << " | doit_dit=" << vr.doit_dit_subset_clean
                           << " | equiv=" << (vr.equivalence_verified ? "PASS" : "FAIL") << "\n";
                 const std::string p = opts.json_path.empty() ? ("results/" + vr.kernel + "_report.json") : opts.json_path;
                 ensure_results_dir(p);
                 JsonWriter vjw(true);
                 write_native_bench_json(vjw, vr);
                 vjw.write_to_file(p);
-                return (vr.equivalence_verified && vr.objdump_zen4_trap_clean) ? 0 : 2;
+                return (vr.equivalence_verified && vr.objdump_zen4_trap_clean &&
+                        vr.doit_dit_subset_clean != "FAIL") ? 0 : 2;
             }
-            const KernelRunBundle b = run_single_kernel(opts.kernel_name, opts, caps, true);
+            const KernelRunBundle b = run_single_kernel(opts.kernel_name, opts, caps, true, true, &active_profile);
             print_bundle_summary(b);
             return (b.search.ct_report.passed && b.emitted_ct.passed &&
                     b.proof.verdict != EquivVerdict::COUNTEREXAMPLE_FOUND &&
-                    b.gfni_ref_matches && b.native_bench.objdump_zen4_trap_clean) ? 0 : 2;
+                    b.gfni_ref_matches && b.native_bench.objdump_zen4_trap_clean &&
+                    b.native_bench.doit_dit_subset_clean != "FAIL") ? 0 : 2;
         } catch (const std::exception& ex) {
             std::cerr << "Error: " << ex.what() << "\n";
             return 1;

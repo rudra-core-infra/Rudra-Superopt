@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "arch": "x86_64",
+  "os": "linux",
+  "cpu_vendor": "AuthenticAMD",
+  "cpu_brand": "AMD Ryzen 5 8600G w/ Radeon 760M Graphics",
+  "calibrated": true,
+  "profile_source": "live_microprobe",
+  "isa": {
+    "avx2": true,
+    "avx512f": true,
+    "avx512vl": true,
+    "avx512bw": true,
+    "gfni": true,
+    "vpclmulqdq": true,
+    "vpopcntdq": true,
+    "neon": false,
+    "sha3": false,
+    "pmull": false,
+    "dit": false
+  },
+  "raw_ticks": {
+    "scalar_alu": 5.3945,
+    "simd_bitwise": 1.7985,
+    "gpr_simd_cross": 7.1787,
+    "gfni_or_gf28": 2.7607,
+    "popcnt_simd": 2.9736,
+    "vpcompressw_ratio": 10.193
+  },
+  "weights": {
+    "scalar_alu_cost": 2,
+    "simd_bitwise_cost": 3,
+    "gpr_simd_cross_penalty": 9,
+    "gfni_or_gf28_cost": 4,
+    "popcnt_simd_cost": 4,
+    "trap_vpcompressw_detected": true
+  }
+}

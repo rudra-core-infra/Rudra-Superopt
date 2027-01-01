@@ -1,4 +1,5 @@
 #include "egraph.hpp"
+#include "rudra/host_profile.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -169,9 +170,29 @@ bool EGraph::is_const_class(uint32_t cid, uint64_t& val_out) const noexcept {
     return false;
 }
 
-uint32_t EGraph::node_cost(const ENode& n) const noexcept {
+uint32_t EGraph::node_cost(const ENode& n, const HostProfile* profile) const noexcept {
     if (n.op == Op::INPUT || n.op == Op::CONST) {
         return 0U;
+    }
+    if (profile != nullptr) {
+        switch (n.op) {
+            case Op::XOR:
+            case Op::AND:
+            case Op::OR:
+            case Op::ANDNOT:
+            case Op::NOT:
+            case Op::ADD:
+            case Op::SUB:
+                return std::max<uint32_t>(1U, profile->scalar_alu_cost * 2U + 1U);
+            case Op::MUX:
+                return std::max<uint32_t>(1U, profile->simd_bitwise_cost * 2U + 2U);
+            case Op::GFNI_AFFINE:
+                return std::max<uint32_t>(1U, profile->gfni_or_gf28_cost * 2U);
+            case Op::GF28_MUL:
+                return std::max<uint32_t>(4U, profile->scalar_alu_cost * 16U);
+            default:
+                break;
+        }
     }
     const OpCost c = op_zen4_cost(n.op);
     return static_cast<uint32_t>(c.latency) * 4U + static_cast<uint32_t>(c.rthroughput_x4);
@@ -568,7 +589,7 @@ EGraphStats EGraph::saturate(uint32_t max_iters, uint32_t max_nodes) {
     return st;
 }
 
-Program EGraph::extract(const Program& orig_meta, const std::vector<uint32_t>& root_eclasses) const {
+Program EGraph::extract(const Program& orig_meta, const std::vector<uint32_t>& root_eclasses, const HostProfile* profile) const {
     const std::size_t nc = classes_.size();
     constexpr uint32_t INF = std::numeric_limits<uint32_t>::max() / 4U;
     std::vector<uint32_t> best_cost(nc, INF);
@@ -588,7 +609,7 @@ Program EGraph::extract(const Program& orig_meta, const std::vector<uint32_t>& r
             }
             for (const ENode& n : classes_[cid].nodes) {
                 const uint8_t ar = op_arity(n.op);
-                uint32_t cost = node_cost(n);
+                uint32_t cost = node_cost(n, profile);
                 bool ok = true;
                 for (uint8_t k = 0; k < ar; ++k) {
                     const uint32_t ch = find(n.children[k]);
@@ -662,7 +683,7 @@ Program EGraph::extract(const Program& orig_meta, const std::vector<uint32_t>& r
     return out.compact_dce();
 }
 
-EGraphResult EGraph::optimize(const Program& p, uint32_t max_iters) {
+EGraphResult EGraph::optimize(const Program& p, uint32_t max_iters, const HostProfile* profile) {
     EGraph eg;
     std::vector<uint32_t> roots;
     eg.import_program(p, roots);
@@ -671,7 +692,7 @@ EGraphResult EGraph::optimize(const Program& p, uint32_t max_iters) {
     const uint32_t cost_before = before_st.critical_path_latency * 4U + before_st.total_rthroughput_x4;
 
     EGraphStats st = eg.saturate(max_iters, 4096U);
-    Program extracted = eg.extract(p, roots);
+    Program extracted = eg.extract(p, roots, profile);
     const ProgramStats after_st = extracted.compute_stats();
     const uint32_t cost_after = after_st.critical_path_latency * 4U + after_st.total_rthroughput_x4;
 

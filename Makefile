@@ -1,11 +1,34 @@
-CXX ?= g++
-STDFLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude -Iinclude/rudra_verify -pthread -fopenmp
-NATIVE_FLAGS := -O3 -march=native $(STDFLAGS)
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+
+ifeq ($(UNAME_S),Darwin)
+    CXX ?= clang++
+    ifeq ($(UNAME_M),arm64)
+        NATIVE_ARCH_FLAG := -mcpu=native
+    else
+        NATIVE_ARCH_FLAG := -march=native
+    endif
+    ifeq ($(OPENMP),1)
+        OMP_FLAGS := -fopenmp
+    else
+        OMP_FLAGS :=
+    endif
+    PTHREAD_FLAG :=
+else
+    CXX ?= g++
+    NATIVE_ARCH_FLAG := -march=native
+    OMP_FLAGS := -fopenmp
+    PTHREAD_FLAG := -pthread
+endif
+
+STDFLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude -Iinclude/rudra_verify $(PTHREAD_FLAG) $(OMP_FLAGS)
+NATIVE_FLAGS := -O3 $(NATIVE_ARCH_FLAG) $(STDFLAGS)
 PORTABLE_FLAGS := -O3 -DPORTABLE=1 $(STDFLAGS)
 SAN_FLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -DPORTABLE=1 $(STDFLAGS)
 
 CORE_SRCS := \
 	src/cpu_features.cpp \
+	src/host_profile.cpp \
 	src/json_writer.cpp \
 	src/ir.cpp \
 	src/ir_parser.cpp \

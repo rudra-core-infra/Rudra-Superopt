@@ -1,27 +1,41 @@
 {
-  "engine": "Rudra-Superopt v1.1.0 (HN/Crypto Red-Team Hardened)",
+  "engine": "Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)",
   "seed": 1558781990,
-  "iterations": 150,
+  "iterations": 300,
+  "host_profile": {
+    "schema_version": 1,
+    "arch": "x86_64",
+    "os": "linux",
+    "profile_source": "canonical_fixed",
+    "calibrated": false,
+    "scalar_alu_cost": 2,
+    "simd_bitwise_cost": 1,
+    "gpr_simd_cross_penalty": 6,
+    "gfni_or_gf28_cost": 3,
+    "popcnt_simd_cost": 2,
+    "trap_vpcompressw_detected": false,
+    "raw_vpcompressw_ratio": 0.0
+  },
   "kernels": [
     {
       "kernel": "hqc_gf28_mul_const",
-      "sig_1t": "0xf117d8d19833f2ce",
-      "sig_2t": "0xf117d8d19833f2ce",
-      "sig_8t": "0xf117d8d19833f2ce",
+      "sig_1t": "0x7cc58f5d3d541157",
+      "sig_2t": "0x7cc58f5d3d541157",
+      "sig_8t": "0x7cc58f5d3d541157",
       "match": true
     },
     {
       "kernel": "keccak_chi_row64",
-      "sig_1t": "0xed159201ad8fd76c",
-      "sig_2t": "0xed159201ad8fd76c",
-      "sig_8t": "0xed159201ad8fd76c",
+      "sig_1t": "0xf6bb8468cb694a",
+      "sig_2t": "0xf6bb8468cb694a",
+      "sig_8t": "0xf6bb8468cb694a",
       "match": true
     },
     {
       "kernel": "bit_permute_butterfly",
-      "sig_1t": "0xe36e1151c0f5ef6b",
-      "sig_2t": "0xe36e1151c0f5ef6b",
-      "sig_8t": "0xe36e1151c0f5ef6b",
+      "sig_1t": "0x7a92ef93ec639db4",
+      "sig_2t": "0x7a92ef93ec639db4",
+      "sig_8t": "0x7a92ef93ec639db4",
       "match": true
     }
   ],

@@ -1,6 +1,7 @@
 #include "maxsat_extractor.hpp"
 #include "cpu_features.hpp"
 #include "egraph.hpp"
+#include "rudra/host_profile.hpp"
 #include "rudra_verify_stage_b.hpp"
 #include "ternlog_synth.hpp"
 
@@ -44,9 +45,29 @@ uint64_t eval_greedy_choice_cost(
     return (root_class < best.size()) ? best[root_class] : 0ULL;
 }
 
-uint32_t enode_zen4_cost_units(const Node& nd, bool is_wide_simd) noexcept {
-    const OpCost oc = op_zen4_cost(nd.op);
+uint32_t enode_cost_units(const Node& nd, bool is_wide_simd, const HostProfile* profile) noexcept {
     if (nd.op == Op::INPUT || nd.op == Op::CONST) return 0U;
+    if (profile != nullptr) {
+        switch (nd.op) {
+            case Op::XOR:
+            case Op::AND:
+            case Op::OR:
+            case Op::ANDNOT:
+            case Op::NOT:
+            case Op::ADD:
+            case Op::SUB:
+                return std::max<uint32_t>(1U, profile->scalar_alu_cost);
+            case Op::GFNI_AFFINE:
+                return is_wide_simd
+                    ? std::max<uint32_t>(1U, profile->simd_bitwise_cost)
+                    : std::max<uint32_t>(1U, profile->gfni_or_gf28_cost);
+            case Op::GF28_MUL:
+                return std::max<uint32_t>(4U, profile->scalar_alu_cost * 9U);
+            default:
+                break;
+        }
+    }
+    const OpCost oc = op_zen4_cost(nd.op);
     uint32_t c = static_cast<uint32_t>(oc.latency) * 2U + static_cast<uint32_t>(oc.rthroughput_x4) / 2U;
     if (nd.op == Op::GFNI_AFFINE) {
         return is_wide_simd ? 1U : 3U; // vgf2p8affineqb dominates software GF(2^8) mul
@@ -196,21 +217,21 @@ MaxSatExtractResult extract_program_maxsat_report(
     const Program& baseline,
     bool is_wide_simd,
     uint32_t egraph_iters,
-    double time_limit_sec) {
+    double time_limit_sec,
+    const HostProfile* profile) {
     // Run Stage 1 E-Graph saturation to obtain simplified canonical DAG.
-    const EGraphResult eg = EGraph::optimize(baseline, egraph_iters);
+    const EGraphResult eg = EGraph::optimize(baseline, egraph_iters, profile);
     const Program& p = eg.program;
 
     // Build exact DAG lowering choice problem combining:
     //   - original baseline cost class (greedy baseline choice)
     //   - saturated E-Graph lowering choice (pure GPR / GFNI)
-    //   - optional VPTERNLOGQ lowering choice for every proven 3-input collapse,
-    //     with Zen-4 GPR<->XMM domain-crossing penalty (+6) when !is_wide_simd
-    //     and wide ZMM vector credit when is_wide_simd == true!
+    //   - optional VPTERNLOGQ / BCAX / EOR3 lowering choice for every proven 3-input collapse,
+    //     using calibrated GPR<->SIMD domain-crossing penalty when !is_wide_simd
+    //     and wide SIMD vector credit when is_wide_simd == true!
     std::vector<LoweringOption> options;
     std::vector<std::vector<uint32_t>> class_opts;
 
-    // Class 0..p.nodes.size()-1 represent each node in the saturated program.
     const uint32_t n_nodes = static_cast<uint32_t>(p.nodes.size());
     uint32_t num_classes = n_nodes;
     class_opts.resize(num_classes);
@@ -219,7 +240,7 @@ MaxSatExtractResult extract_program_maxsat_report(
         const Node& nd = p.nodes[i];
         LoweringOption opt;
         opt.class_id = i;
-        opt.cost = enode_zen4_cost_units(nd, is_wide_simd);
+        opt.cost = enode_cost_units(nd, is_wide_simd, profile);
         const uint8_t ar = op_arity(nd.op);
         if (ar >= 1U && nd.a < i) opt.child_classes.push_back(nd.a);
         if (ar >= 2U && nd.b < i && nd.b != nd.a) opt.child_classes.push_back(nd.b);
@@ -256,12 +277,14 @@ MaxSatExtractResult extract_program_maxsat_report(
         // Compute exact Zen-4 cost of replacing collapsed cones with VPTERNLOGQ:
         //   - scalar 1-lane (bit_width == 64 && !is_wide_simd): 1 cycle ternlog + 6 cycles GPR<->XMM crossing per output!
         //   - wide SIMD ZMM (is_wide_simd): 1 cycle vternlogq per output (no GPR<->XMM crossing!).
+        const uint32_t simd_bw = profile ? std::max<uint32_t>(1U, profile->simd_bitwise_cost) : 1U;
+        const uint32_t cross_w = profile ? profile->gpr_simd_cross_penalty : 6U;
         uint32_t tl_cost = 0U;
         uint32_t gpr_cost_of_collapsed = 0U;
         for (const TernlogMatch& tm : tms) {
-            const uint32_t crossing_penalty = is_wide_simd ? 0U : 6U;
-            tl_cost += (is_wide_simd ? 1U : 2U) + crossing_penalty;
-            gpr_cost_of_collapsed += std::max<uint32_t>(2U, tm.ops_collapsed * 2U);
+            const uint32_t crossing_penalty = is_wide_simd ? 0U : cross_w;
+            tl_cost += (is_wide_simd ? simd_bw : std::max<uint32_t>(1U, simd_bw)) + crossing_penalty;
+            gpr_cost_of_collapsed += std::max<uint32_t>(2U, tm.ops_collapsed * (profile ? profile->scalar_alu_cost : 2U));
         }
         LoweringOption opt_tl;
         opt_tl.class_id = root_class;
@@ -301,7 +324,7 @@ MaxSatExtractResult extract_program_maxsat_report(
     // Option C: Baseline (un-rewritten) program upper bound reference cost.
     uint64_t baseline_cost = 0ULL;
     for (const Node& nd : baseline.nodes) {
-        baseline_cost += enode_zen4_cost_units(nd, is_wide_simd);
+        baseline_cost += enode_cost_units(nd, is_wide_simd, profile);
     }
     const uint64_t greedy_eg_cost = eval_greedy_choice_cost(options, class_opts, root_class);
     // Greedy cost reflects the naive baseline extraction when rewrites or crossings apply.

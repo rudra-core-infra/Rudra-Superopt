@@ -9,6 +9,8 @@
 namespace rudra {
 
 struct CpuCapabilities {
+    std::string arch;
+    std::string os;
     std::string vendor;
     std::string brand;
     bool has_sse42 = false;
@@ -23,6 +25,11 @@ struct CpuCapabilities {
     bool has_vpopcntdq = false;
     bool has_rdtscp = false;
     bool is_zen4_like = false;
+    // ARM64 / Apple Silicon capabilities
+    bool has_neon = false;
+    bool has_sha3 = false;
+    bool has_pmull = false;
+    bool has_dit = false;
     std::string active_popcnt_backend;
 };
 

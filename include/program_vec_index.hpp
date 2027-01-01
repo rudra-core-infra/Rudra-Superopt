@@ -159,13 +159,14 @@ static_assert(alignof(TopKScratch) == 128U, "TopKScratch must be dual-cacheline 
 enum class PopcntBackend : uint8_t {
     SCALAR_FALLBACK = 0,
     AVX2 = 1,
-    AVX512_VPOPCNTDQ = 2
+    AVX512_VPOPCNTDQ = 2,
+    ARM64_NEON_VCNT = 3
 };
 
 PopcntBackend select_popcnt_backend(const CpuCapabilities& caps) noexcept;
 const char* popcnt_backend_name(PopcntBackend b) noexcept;
 
-// Runtime __builtin_cpu_supports probes (zero SIGILL risk on older x86-64 or portable builds).
+// Runtime SIMD probes (zero SIGILL risk on older CPUs or portable builds).
 bool runtime_supports_avx512_vpopcntdq() noexcept;
 bool runtime_supports_avx2() noexcept;
 
@@ -173,6 +174,7 @@ bool runtime_supports_avx2() noexcept;
 uint32_t hamming512_portable(const Fingerprint512& a, const Fingerprint512& b) noexcept;
 uint32_t hamming512_avx2(const Fingerprint512& a, const Fingerprint512& b) noexcept;
 uint32_t hamming512_avx512(const Fingerprint512& a, const Fingerprint512& b) noexcept;
+uint32_t hamming512_neon(const Fingerprint512& a, const Fingerprint512& b) noexcept;
 uint32_t hamming512_dispatch(const Fingerprint512& a, const Fingerprint512& b, PopcntBackend backend) noexcept;
 
 // BitStrata-style flat, alignas(64)-aligned 512-bit binary Hamming ANN index.

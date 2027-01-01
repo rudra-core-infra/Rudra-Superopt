@@ -35,6 +35,9 @@ struct NativeBenchReport {
     bool used_rdtscp = false;
     bool objdump_available = false;
     bool objdump_zen4_trap_clean = true;
+    std::string disasm_tool = "none";
+    std::string doit_dit_subset_clean = "UNAVAILABLE"; // "PASS" | "FAIL" | "UNAVAILABLE"
+    std::vector<std::string> flagged_insns;
     std::string compiler_cmd;
     std::string active_isa_path;
     std::string key_simd_opcode;
@@ -52,6 +55,25 @@ struct NativeBenchReport {
     std::string emitted_header_path;
     std::string error_note;
 };
+
+struct DisasmAuditResult {
+    bool available = false;
+    std::string tool_name = "none"; // "objdump" | "llvm-objdump" | "otool" | "none"
+    int64_t ref_insns = -1;
+    int64_t synth_insns = -1;
+    std::string key_simd_opcode;
+    bool zen4_trap_clean = true;
+    std::string doit_dit_subset_clean = "UNAVAILABLE"; // "PASS" | "FAIL" | "UNAVAILABLE"
+    std::vector<std::string> flagged_insns;
+};
+
+// Parse disassembly output (objdump / llvm-objdump / otool -tV) and verify
+// TCHES-2025 DOIT (x86-64) / DIT (ARM64) safe instruction-subset compliance.
+// Scope: emitted kernel instruction subset only (does not claim MSR control from userland).
+DisasmAuditResult audit_disassembly_text(
+    const std::string& disasm_text,
+    const std::string& tool_name,
+    bool is_arm64 = false);
 
 // Compile and run real native head-to-head benchmark for any of the 9 built-in kernels/benchmarks.
 NativeBenchReport run_native_benchmark(

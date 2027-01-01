@@ -1,5 +1,5 @@
 {
-  "engine": "Rudra-Superopt v1.1.0 (HN/Crypto Red-Team Hardened)",
+  "engine": "Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)",
   "mode": "custom_ir",
   "ir_path": "examples/custom_xor3_mix.ir",
   "kernel": "custom_xor3_mix",
@@ -64,17 +64,17 @@
   },
   "dudect": {
     "samples_per_class": 2048,
-    "mean_class_a_cycles": 41.047,
-    "mean_class_b_cycles": 37.955,
-    "t_statistic": 1.0274,
-    "final_abs_t": 1.0274,
-    "max_abs_t": 1.0509,
+    "mean_class_a_cycles": 140.443,
+    "mean_class_b_cycles": 147.17,
+    "t_statistic": -2.457,
+    "final_abs_t": 2.457,
+    "max_abs_t": 2.8732,
     "threshold": 4.5,
     "outlier_cropping_applied": false,
     "pass_no_leak": true,
     "verdict": "PASS_NO_STATISTICAL_LEAK"
   },
   "best_header_path": "results/best_custom_xor3_mix.hpp",
-  "header_sha256": "e8e7ee890f1241785017639794763d87d924e4e8a8630115f9cf8fbc68b0af4c",
+  "header_sha256": "f57d8a849bf41caf9475f9f4c4f155fba9e9e20f900ea077a72a11581febbea5",
   "all_gates_passed": true
 }

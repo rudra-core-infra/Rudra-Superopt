@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -123,24 +124,99 @@ ProcOutput run_exec_capture(const std::vector<std::string>& args) {
     }
     return out;
 }
+#endif
 
-struct ObjdumpAudit {
-    bool available = false;
-    int64_t ref_insns = -1;
-    int64_t synth_insns = -1;
-    std::string key_simd_opcode;
-    bool zen4_trap_clean = true;
-};
+bool is_forbidden_doit_dit_mnemonic(const std::string& m) noexcept {
+    return m == "div" || m == "idiv" || m == "divq" || m == "idivq" ||
+           m == "divl" || m == "idivl" || m == "divw" || m == "idivw" ||
+           m == "divb" || m == "idivb" || m == "udiv" || m == "sdiv" ||
+           m == "vpcompressw" || m == "vpcompressd" ||
+           m == "vpexpandw" || m == "vpexpandd";
+}
 
-ObjdumpAudit audit_binary_objdump(const std::string& bin_path) {
-    ObjdumpAudit res;
-    const ProcOutput po = run_exec_capture({"objdump", "-d", "-C", "--no-show-raw-insn", bin_path});
-    if (po.exit_code != 0 || po.stdout_text.empty()) {
+bool is_zen4_trap_mnemonic(const std::string& m) noexcept {
+    return m == "vpcompressw" || m == "vpcompressd" ||
+           m == "vpexpandw" || m == "vpexpandd";
+}
+
+std::string to_lower_ascii(std::string s) {
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+}
+
+std::string extract_mnemonic_token(const std::string& line) {
+    // Handles objdump / llvm-objdump (`  addr:\tmnemonic ...`) and otool (`addr\tmnemonic ...`).
+    std::string body;
+    const std::size_t tab_pos = line.find('\t');
+    if (tab_pos != std::string::npos) {
+        body = line.substr(tab_pos + 1U);
+    } else {
+        const std::size_t colon = line.find(':');
+        if (colon == std::string::npos) return {};
+        body = line.substr(colon + 1U);
+    }
+    std::size_t i = 0U;
+    while (i < body.size() && (body[i] == ' ' || body[i] == '\t')) ++i;
+    // Skip optional raw hex opcode bytes/words if present (e.g., if a tool didn't honor --no-show-raw-insn).
+    while (i < body.size()) {
+        std::size_t j = i;
+        while (j < body.size() && body[j] != ' ' && body[j] != '\t' && body[j] != ',') ++j;
+        const std::string tok = body.substr(i, j - i);
+        bool all_hex = (tok.size() == 2U || tok.size() == 4U || tok.size() == 8U);
+        if (all_hex) {
+            for (char ch : tok) {
+                if (!std::isxdigit(static_cast<unsigned char>(ch))) {
+                    all_hex = false;
+                    break;
+                }
+            }
+        }
+        if (all_hex && j < body.size()) {
+            i = j;
+            while (i < body.size() && (body[i] == ' ' || body[i] == '\t')) ++i;
+            continue;
+        }
+        return to_lower_ascii(tok);
+    }
+    return {};
+}
+
+bool is_symbol_header_line(const std::string& line, std::string& sym_name) {
+    // objdump/llvm-objdump: `0000000000001234 <bench_synth_kernel>:`
+    if (!line.empty() && line.back() == ':') {
+        const std::size_t lt = line.find('<');
+        const std::size_t gt = line.find('>');
+        if (lt != std::string::npos && gt != std::string::npos && gt > lt) {
+            sym_name = line.substr(lt + 1U, gt - lt - 1U);
+            return true;
+        }
+        // otool -tV: `_bench_synth_kernel:` or `bench_synth_kernel:`
+        if (line.find('\t') == std::string::npos && line.find(' ') == std::string::npos) {
+            sym_name = line.substr(0U, line.size() - 1U);
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+DisasmAuditResult audit_disassembly_text(
+    const std::string& disasm_text,
+    const std::string& tool_name,
+    bool is_arm64) {
+    DisasmAuditResult res;
+    if (disasm_text.empty()) {
         return res;
     }
     res.available = true;
+    res.tool_name = tool_name.empty() ? "unknown" : tool_name;
+    res.zen4_trap_clean = true;
+    res.doit_dit_subset_clean = "PASS";
 
-    std::istringstream iss(po.stdout_text);
+    std::istringstream iss(disasm_text);
     std::string line;
     enum class Sym { NONE, REF, SYNTH };
     Sym cur = Sym::NONE;
@@ -152,37 +228,57 @@ ObjdumpAudit audit_binary_objdump(const std::string& bin_path) {
     bool saw_ternlog = false;
     bool saw_vpopcnt = false;
     bool saw_vpclmul = false;
+    bool saw_bcax = false;
+    bool saw_eor3 = false;
+    bool saw_cnt = false;
+    bool saw_pmull = false;
+
+    auto record_flag = [&](const std::string& mnem) {
+        if (std::find(res.flagged_insns.begin(), res.flagged_insns.end(), mnem) == res.flagged_insns.end()) {
+            res.flagged_insns.push_back(mnem);
+        }
+    };
 
     while (std::getline(iss, line)) {
-        // Zen-4 forbidden instruction audit across the ENTIRE compiled binary.
-        if (line.find("vpcompressw") != std::string::npos ||
-            line.find("vpcompressd") != std::string::npos) {
-            res.zen4_trap_clean = false;
-        }
-        if (!line.empty() && line.back() == ':' && line.find('<') != std::string::npos) {
-            if (line.find("bench_ref_kernel") != std::string::npos) cur = Sym::REF;
-            else if (line.find("bench_synth_kernel") != std::string::npos) cur = Sym::SYNTH;
+        std::string sym_name;
+        if (is_symbol_header_line(line, sym_name)) {
+            if (sym_name.find("bench_ref_kernel") != std::string::npos) cur = Sym::REF;
+            else if (sym_name.find("bench_synth_kernel") != std::string::npos) cur = Sym::SYNTH;
             else cur = Sym::NONE;
             continue;
         }
+
+        const std::string mnem = extract_mnemonic_token(line);
+        if (!mnem.empty() && is_zen4_trap_mnemonic(mnem)) {
+            res.zen4_trap_clean = false;
+            res.doit_dit_subset_clean = "FAIL";
+            record_flag(mnem);
+        }
+
         if (cur == Sym::NONE) continue;
         if (line.empty()) {
             cur = Sym::NONE;
             continue;
         }
-        const std::size_t tab_pos = line.find('\t');
-        if (tab_pos == std::string::npos) continue;
+        if (mnem.empty()) continue;
 
         if (cur == Sym::REF) {
             ++ref_c;
         } else if (cur == Sym::SYNTH) {
             ++syn_c;
-            std::string insn_part = line.substr(tab_pos + 1U);
-            if (insn_part.find("vgf2p8affineinvqb") != std::string::npos) saw_gfni_inv = true;
-            if (insn_part.find("vgf2p8affineqb") != std::string::npos) saw_gfni = true;
-            if (insn_part.find("vpternlogq") != std::string::npos) saw_ternlog = true;
-            if (insn_part.find("vpopcntq") != std::string::npos) saw_vpopcnt = true;
-            if (insn_part.find("vpclmulqdq") != std::string::npos) saw_vpclmul = true;
+            if (is_forbidden_doit_dit_mnemonic(mnem)) {
+                res.doit_dit_subset_clean = "FAIL";
+                record_flag(mnem);
+            }
+            if (mnem.find("vgf2p8affineinvqb") != std::string::npos) saw_gfni_inv = true;
+            if (mnem.find("vgf2p8affineqb") != std::string::npos) saw_gfni = true;
+            if (mnem.find("vpternlogq") != std::string::npos) saw_ternlog = true;
+            if (mnem.find("vpopcntq") != std::string::npos) saw_vpopcnt = true;
+            if (mnem.find("vpclmulqdq") != std::string::npos) saw_vpclmul = true;
+            if (mnem == "bcax" || mnem.find("vbcax") != std::string::npos) saw_bcax = true;
+            if (mnem == "eor3" || mnem.find("veor3") != std::string::npos) saw_eor3 = true;
+            if (mnem == "cnt" || mnem.find("vcnt") != std::string::npos) saw_cnt = true;
+            if (mnem.find("pmull") != std::string::npos) saw_pmull = true;
         }
     }
 
@@ -195,8 +291,13 @@ ObjdumpAudit audit_binary_objdump(const std::string& bin_path) {
     if (saw_ternlog) ops.push_back("vpternlogq");
     if (saw_vpopcnt) ops.push_back("vpopcntq");
     if (saw_vpclmul) ops.push_back("vpclmulqdq");
+    if (saw_bcax) ops.push_back("bcax");
+    if (saw_eor3) ops.push_back("eor3");
+    if (saw_cnt) ops.push_back("cnt");
+    if (saw_pmull) ops.push_back("pmull");
+
     if (ops.empty()) {
-        res.key_simd_opcode = "scalar/bmi";
+        res.key_simd_opcode = is_arm64 ? "scalar/arm64" : "scalar/bmi";
     } else {
         std::ostringstream oss;
         for (std::size_t i = 0; i < ops.size(); ++i) {
@@ -206,6 +307,29 @@ ObjdumpAudit audit_binary_objdump(const std::string& bin_path) {
         res.key_simd_opcode = oss.str();
     }
     return res;
+}
+
+namespace {
+
+#if defined(__linux__) || defined(__unix__)
+DisasmAuditResult audit_binary_disasm(const std::string& bin_path, bool is_arm64) {
+    struct Candidate {
+        const char* name;
+        std::vector<std::string> args;
+    };
+    std::vector<Candidate> tools;
+    tools.push_back({"objdump", {"objdump", "-d", "-C", "--no-show-raw-insn", bin_path}});
+    tools.push_back({"llvm-objdump", {"llvm-objdump", "-d", "--demangle", "--no-show-raw-insn", bin_path}});
+#if defined(__APPLE__)
+    tools.push_back({"otool", {"otool", "-tV", bin_path}});
+#endif
+    for (const Candidate& cand : tools) {
+        const ProcOutput po = run_exec_capture(cand.args);
+        if (po.exit_code == 0 && !po.stdout_text.empty()) {
+            return audit_disassembly_text(po.stdout_text, cand.name, is_arm64);
+        }
+    }
+    return DisasmAuditResult{};
 }
 #endif
 
@@ -280,17 +404,55 @@ std::string emit_vector_kernel_header(
     const std::string xor3_hx = format_imm8_hex(xor3_imm8_auto);
 
     std::ostringstream oss;
-    oss << "// Auto-generated by Rudra-Superopt v1.1.0 (HN/Crypto Red-Team Hardened)\n";
+    oss << "// Auto-generated by Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)\n";
     oss << "// Kernel: " << kernel_id << "\n";
-    oss << "// Runtime-dispatched fast path (__builtin_cpu_supports) + portable CT scalar fallback.\n";
-    oss << "// Zero branches on secrets, zero secret-indexed loads, zero Zen-4 vpcompressw/d mem stores.\n";
+    oss << "// Runtime-dispatched fast path (x86-64 AVX-512/GFNI or ARM64 NEON/SHA3) + portable CT scalar fallback.\n";
+    oss << "// Zero branches on secrets, zero secret-indexed loads, zero vpcompressw/d or div/idiv/udiv/sdiv.\n";
     oss << "#pragma once\n";
     oss << "#include <array>\n";
+    oss << "#include <cstddef>\n";
     oss << "#include <cstdint>\n";
     oss << "#if defined(__x86_64__) || defined(_M_X64)\n";
     oss << "#include <immintrin.h>\n";
+    oss << "#elif (defined(__aarch64__) || defined(__arm64__)) && defined(__ARM_NEON)\n";
+    oss << "#include <arm_neon.h>\n";
+    oss << "#if defined(__linux__)\n#include <sys/auxv.h>\n#elif defined(__APPLE__)\n#include <sys/sysctl.h>\n#endif\n";
     oss << "#endif\n\n";
     oss << "namespace rudra_synth {\n\n";
+    oss << "struct ScopedDitGuard {\n";
+    oss << "#if (defined(__aarch64__) || defined(__arm64__)) && (defined(__GNUC__) || defined(__clang__))\n";
+    oss << "    uint64_t prev_dit_ = 0ULL;\n";
+    oss << "    bool active_ = false;\n";
+    oss << "    static inline bool cpu_supports_dit() noexcept {\n";
+    oss << "        static const bool supported = []() noexcept -> bool {\n";
+    oss << "#if defined(__linux__)\n";
+    oss << "            return (getauxval(AT_HWCAP) & (1UL << 24U)) != 0UL;\n";
+    oss << "#elif defined(__APPLE__)\n";
+    oss << "            int val = 0; std::size_t sz = sizeof(val);\n";
+    oss << "            return (sysctlbyname(\"hw.optional.arm.FEAT_DIT\", &val, &sz, nullptr, 0) == 0) && (val != 0);\n";
+    oss << "#else\n";
+    oss << "            return false;\n";
+    oss << "#endif\n";
+    oss << "        }();\n";
+    oss << "        return supported;\n";
+    oss << "    }\n";
+    oss << "    ScopedDitGuard() noexcept {\n";
+    oss << "        if (cpu_supports_dit()) {\n";
+    oss << "            asm volatile(\"mrs %0, S3_3_C4_C2_5\" : \"=r\"(prev_dit_));\n";
+    oss << "            asm volatile(\"msr S3_3_C4_C2_5, %0\\n\\tisb\" : : \"r\"(uint64_t{1} << 24U) : \"memory\");\n";
+    oss << "            active_ = true;\n";
+    oss << "        }\n";
+    oss << "    }\n";
+    oss << "    ~ScopedDitGuard() noexcept {\n";
+    oss << "        if (active_) asm volatile(\"msr S3_3_C4_C2_5, %0\\n\\tisb\" : : \"r\"(prev_dit_) : \"memory\");\n";
+    oss << "    }\n";
+    oss << "#else\n";
+    oss << "    ScopedDitGuard() noexcept = default;\n";
+    oss << "    ~ScopedDitGuard() noexcept = default;\n";
+    oss << "#endif\n";
+    oss << "    ScopedDitGuard(const ScopedDitGuard&) = delete;\n";
+    oss << "    ScopedDitGuard& operator=(const ScopedDitGuard&) = delete;\n";
+    oss << "};\n\n";
 
     // Helper: portable CT GF(2^8) mul mod 0x11D.
     if (kernel_id == "hqc_gf28_vec64_mul" || kernel_id == "hqc_gf28_rs_butterfly64") {
@@ -320,6 +482,7 @@ std::string emit_vector_kernel_header(
         oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out), _mm512_gf2p8affine_epi64_epi8(vx, vm, 0));\n";
         oss << "}\n#endif\n";
         oss << "inline void rudra_hqc_gf28_vec64_mul(const uint8_t* in, uint8_t* out) noexcept {\n";
+        oss << "    ScopedDitGuard dit_guard; (void)dit_guard;\n";
         oss << "#if defined(__AVX512F__) && defined(__GFNI__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
         oss << "    rudra_hqc_gf28_vec64_mul_avx512(in, out);\n";
         oss << "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
@@ -348,12 +511,37 @@ std::string emit_vector_kernel_header(
         oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 24), _mm512_ternarylogic_epi64(a3, a4, a0, " << chi_hx << "));\n";
         oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 32), _mm512_ternarylogic_epi64(a4, a0, a1, " << chi_hx << "));\n";
         oss << "}\n#endif\n";
+        oss << "#if (defined(__aarch64__) || defined(__arm64__)) && defined(__ARM_NEON) && !defined(PORTABLE)\n";
+        oss << "inline void rudra_keccak_chi_vec8_neon(const uint64_t* a, uint64_t* out) noexcept {\n";
+        oss << "    for (int lane = 0; lane < 8; lane += 2) {\n";
+        oss << "        const uint64x2_t a0 = vld1q_u64(a + 0 + lane);\n";
+        oss << "        const uint64x2_t a1 = vld1q_u64(a + 8 + lane);\n";
+        oss << "        const uint64x2_t a2 = vld1q_u64(a + 16 + lane);\n";
+        oss << "        const uint64x2_t a3 = vld1q_u64(a + 24 + lane);\n";
+        oss << "        const uint64x2_t a4 = vld1q_u64(a + 32 + lane);\n";
+        oss << "#if defined(__ARM_FEATURE_SHA3)\n";
+        oss << "        vst1q_u64(out + 0 + lane,  vbcaxq_u64(a0, a2, a1));\n";
+        oss << "        vst1q_u64(out + 8 + lane,  vbcaxq_u64(a1, a3, a2));\n";
+        oss << "        vst1q_u64(out + 16 + lane, vbcaxq_u64(a2, a4, a3));\n";
+        oss << "        vst1q_u64(out + 24 + lane, vbcaxq_u64(a3, a0, a4));\n";
+        oss << "        vst1q_u64(out + 32 + lane, vbcaxq_u64(a4, a1, a0));\n";
+        oss << "#else\n";
+        oss << "        vst1q_u64(out + 0 + lane,  veorq_u64(a0, vbicq_u64(a2, a1)));\n";
+        oss << "        vst1q_u64(out + 8 + lane,  veorq_u64(a1, vbicq_u64(a3, a2)));\n";
+        oss << "        vst1q_u64(out + 16 + lane, veorq_u64(a2, vbicq_u64(a4, a3)));\n";
+        oss << "        vst1q_u64(out + 24 + lane, veorq_u64(a3, vbicq_u64(a0, a4)));\n";
+        oss << "        vst1q_u64(out + 32 + lane, veorq_u64(a4, vbicq_u64(a1, a0)));\n";
+        oss << "#endif\n";
+        oss << "    }\n}\n#endif\n";
         oss << "inline void rudra_keccak_chi_vec8(const uint64_t* a, uint64_t* out) noexcept {\n";
+        oss << "    ScopedDitGuard dit_guard; (void)dit_guard;\n";
         oss << "#if defined(__AVX512F__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
         oss << "    rudra_keccak_chi_vec8_avx512(a, out);\n";
         oss << "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
         oss << "    static const bool ok = __builtin_cpu_supports(\"avx512f\");\n";
         oss << "    if (ok) rudra_keccak_chi_vec8_avx512(a, out); else rudra_keccak_chi_vec8_scalar(a, out);\n";
+        oss << "#elif (defined(__aarch64__) || defined(__arm64__)) && defined(__ARM_NEON) && !defined(PORTABLE)\n";
+        oss << "    rudra_keccak_chi_vec8_neon(a, out);\n";
         oss << "#else\n    rudra_keccak_chi_vec8_scalar(a, out);\n#endif\n}\n";
     } else if (kernel_id == "aes_sbox_gfni_vec64") {
         oss << "static constexpr uint64_t kAesSboxMatHw = 0x" << std::hex << kAesSboxMatHw << "ULL;\n" << std::dec;
@@ -392,6 +580,7 @@ std::string emit_vector_kernel_header(
         oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out), _mm512_gf2p8affineinv_epi64_epi8(vx, vm, 0x63));\n";
         oss << "}\n#endif\n";
         oss << "inline void rudra_aes_sbox_gfni_vec64(const uint8_t* in, uint8_t* out) noexcept {\n";
+        oss << "    ScopedDitGuard dit_guard; (void)dit_guard;\n";
         oss << "#if defined(__AVX512F__) && defined(__GFNI__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
         oss << "    rudra_aes_sbox_gfni_vec64_avx512(in, out);\n";
         oss << "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
@@ -417,6 +606,7 @@ std::string emit_vector_kernel_header(
         oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(acc), _mm512_ternarylogic_epi64(va, p0, p1, " << xor3_hx << "));\n";
         oss << "}\n#endif\n";
         oss << "inline void rudra_hqc_gf28_rs_butterfly64(const uint8_t* x, const uint8_t* y, uint8_t* acc) noexcept {\n";
+        oss << "    ScopedDitGuard dit_guard; (void)dit_guard;\n";
         oss << "#if defined(__AVX512F__) && defined(__GFNI__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
         oss << "    rudra_hqc_gf28_rs_butterfly64_avx512(x, y, acc);\n";
         oss << "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
@@ -441,12 +631,24 @@ std::string emit_vector_kernel_header(
         oss << "    const __mmask8 parity_mask = _mm512_test_epi64_mask(vp, _mm512_set1_epi64(1LL));\n";
         oss << "    return static_cast<uint8_t>(parity_mask);\n";
         oss << "}\n#endif\n";
+        oss << "#if (defined(__aarch64__) || defined(__arm64__)) && defined(__ARM_NEON) && !defined(PORTABLE)\n";
+        oss << "inline uint8_t rudra_qldpc_syndrome_parity_vec64_neon(const uint64_t* row, const uint64_t* err) noexcept {\n";
+        oss << "    uint8_t out = 0U;\n";
+        oss << "    for (int i = 0; i < 8; i += 2) {\n";
+        oss << "        const uint64x2_t v = vandq_u64(vld1q_u64(row + i), vld1q_u64(err + i));\n";
+        oss << "        const uint64x2_t cnt = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u64(v)))));\n";
+        oss << "        out |= static_cast<uint8_t>((vgetq_lane_u64(cnt, 0) & 1ULL) << i);\n";
+        oss << "        out |= static_cast<uint8_t>((vgetq_lane_u64(cnt, 1) & 1ULL) << (i + 1));\n";
+        oss << "    }\n    return out;\n}\n#endif\n";
         oss << "inline uint8_t rudra_qldpc_syndrome_parity_vec64(const uint64_t* row, const uint64_t* err) noexcept {\n";
+        oss << "    ScopedDitGuard dit_guard; (void)dit_guard;\n";
         oss << "#if defined(__AVX512F__) && defined(__AVX512VPOPCNTDQ__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
         oss << "    return rudra_qldpc_syndrome_parity_vec64_avx512(row, err);\n";
         oss << "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
         oss << "    static const bool ok = __builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"avx512vpopcntdq\");\n";
         oss << "    return ok ? rudra_qldpc_syndrome_parity_vec64_avx512(row, err) : rudra_qldpc_syndrome_parity_vec64_scalar(row, err);\n";
+        oss << "#elif (defined(__aarch64__) || defined(__arm64__)) && defined(__ARM_NEON) && !defined(PORTABLE)\n";
+        oss << "    return rudra_qldpc_syndrome_parity_vec64_neon(row, err);\n";
         oss << "#else\n    return rudra_qldpc_syndrome_parity_vec64_scalar(row, err);\n#endif\n}\n";
     } else if (kernel_id == "ascon_sbox_vec8") {
         oss << "// NIST LWC Ascon 5-bit S-box (8-parallel 64-bit lanes in 5x512b ZMM registers).\n";
@@ -498,12 +700,44 @@ std::string emit_vector_kernel_header(
         oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 24), z3);\n";
         oss << "    _mm512_storeu_si512(reinterpret_cast<void*>(out + 32), y4);\n";
         oss << "}\n#endif\n";
+        oss << "#if (defined(__aarch64__) || defined(__arm64__)) && defined(__ARM_NEON) && !defined(PORTABLE)\n";
+        oss << "inline void rudra_ascon_sbox_vec8_neon(const uint64_t* in, uint64_t* out) noexcept {\n";
+        oss << "    const uint64x2_t ones = vdupq_n_u64(~0ULL);\n";
+        oss << "    for (int lane = 0; lane < 8; lane += 2) {\n";
+        oss << "        uint64x2_t x0 = vld1q_u64(in + 0 + lane);\n";
+        oss << "        uint64x2_t x1 = vld1q_u64(in + 8 + lane);\n";
+        oss << "        uint64x2_t x2 = vld1q_u64(in + 16 + lane);\n";
+        oss << "        uint64x2_t x3 = vld1q_u64(in + 24 + lane);\n";
+        oss << "        uint64x2_t x4 = vld1q_u64(in + 32 + lane);\n";
+        oss << "        x0 = veorq_u64(x0, x4); x4 = veorq_u64(x4, x3); x2 = veorq_u64(x2, x1);\n";
+        oss << "#if defined(__ARM_FEATURE_SHA3)\n";
+        oss << "        const uint64x2_t y0 = vbcaxq_u64(x0, x2, x1);\n";
+        oss << "        const uint64x2_t y1 = vbcaxq_u64(x1, x3, x2);\n";
+        oss << "        const uint64x2_t y2 = vbcaxq_u64(x2, x4, x3);\n";
+        oss << "        const uint64x2_t y3 = vbcaxq_u64(x3, x0, x4);\n";
+        oss << "        const uint64x2_t y4 = vbcaxq_u64(x4, x1, x0);\n";
+        oss << "#else\n";
+        oss << "        const uint64x2_t y0 = veorq_u64(x0, vbicq_u64(x2, x1));\n";
+        oss << "        const uint64x2_t y1 = veorq_u64(x1, vbicq_u64(x3, x2));\n";
+        oss << "        const uint64x2_t y2 = veorq_u64(x2, vbicq_u64(x4, x3));\n";
+        oss << "        const uint64x2_t y3 = veorq_u64(x3, vbicq_u64(x0, x4));\n";
+        oss << "        const uint64x2_t y4 = veorq_u64(x4, vbicq_u64(x1, x0));\n";
+        oss << "#endif\n";
+        oss << "        vst1q_u64(out + 0 + lane,  veorq_u64(y0, y4));\n";
+        oss << "        vst1q_u64(out + 8 + lane,  veorq_u64(y1, y0));\n";
+        oss << "        vst1q_u64(out + 16 + lane, veorq_u64(y2, ones));\n";
+        oss << "        vst1q_u64(out + 24 + lane, veorq_u64(y3, y2));\n";
+        oss << "        vst1q_u64(out + 32 + lane, y4);\n";
+        oss << "    }\n}\n#endif\n";
         oss << "inline void rudra_ascon_sbox_vec8(const uint64_t* in, uint64_t* out) noexcept {\n";
+        oss << "    ScopedDitGuard dit_guard; (void)dit_guard;\n";
         oss << "#if defined(__AVX512F__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
         oss << "    rudra_ascon_sbox_vec8_avx512(in, out);\n";
         oss << "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(PORTABLE)\n";
         oss << "    static const bool ok = __builtin_cpu_supports(\"avx512f\");\n";
         oss << "    if (ok) rudra_ascon_sbox_vec8_avx512(in, out); else rudra_ascon_sbox_vec8_scalar(in, out);\n";
+        oss << "#elif (defined(__aarch64__) || defined(__arm64__)) && defined(__ARM_NEON) && !defined(PORTABLE)\n";
+        oss << "    rudra_ascon_sbox_vec8_neon(in, out);\n";
         oss << "#else\n    rudra_ascon_sbox_vec8_scalar(in, out);\n#endif\n}\n";
     }
 
@@ -537,6 +771,12 @@ std::string build_native_bench_source(
     oss << "        unsigned lo = 0, hi = 0, aux = 0;\n";
     oss << "        asm volatile(\"lfence\\n\\trdtscp\\n\\tlfence\" : \"=a\"(lo), \"=d\"(hi), \"=c\"(aux) : : \"memory\");\n";
     oss << "        return (static_cast<uint64_t>(hi) << 32U) | static_cast<uint64_t>(lo);\n";
+    oss << "    }\n";
+    oss << "#elif defined(__aarch64__) || defined(__arm64__)\n";
+    oss << "    if (use_rdtscp) {\n";
+    oss << "        uint64_t cnt = 0ULL;\n";
+    oss << "        asm volatile(\"isb\\n\\tmrs %0, cntvct_el0\\n\\tisb\" : \"=r\"(cnt) : : \"memory\");\n";
+    oss << "        return cnt;\n";
     oss << "    }\n#else\n    (void)use_rdtscp;\n#endif\n";
     oss << "    const auto now = std::chrono::steady_clock::now().time_since_epoch();\n";
     oss << "    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());\n}\n";
@@ -886,7 +1126,16 @@ NativeBenchReport run_native_benchmark(
     rep.error_note = "Native subprocess bench harness requires POSIX.";
     return rep;
 #else
-    if (kernel_id == "hqc_gf28_vec64_mul") {
+    const bool is_arm64 = (caps.arch == "arm64");
+    if (is_arm64) {
+        if (kernel_id == "keccak_chi_vec8" || kernel_id == "ascon_sbox_vec8") {
+            rep.active_isa_path = caps.has_sha3 ? "arm64-neon+sha3 (vbcax)" : (caps.has_neon ? "arm64-neon" : "portable-ct");
+        } else if (kernel_id == "qldpc_syndrome_parity_vec64") {
+            rep.active_isa_path = caps.has_neon ? "arm64-neon-vcnt" : "portable-ct";
+        } else {
+            rep.active_isa_path = caps.has_neon ? "arm64-neon (ct fallback)" : "portable-ct";
+        }
+    } else if (kernel_id == "hqc_gf28_vec64_mul") {
         rep.active_isa_path = (caps.has_avx512f && caps.has_gfni) ? "avx512f+gfni" : (caps.has_gfni ? "sse+gfni" : "portable-ct");
     } else if (kernel_id == "aes_sbox_gfni_vec64") {
         rep.active_isa_path = (caps.has_avx512f && caps.has_gfni) ? "avx512f+gfni (inv)" : "portable-ct";
@@ -955,11 +1204,22 @@ NativeBenchReport run_native_benchmark(
         }
     }
 
+#if defined(__APPLE__)
+    const char* default_cxx = "clang++";
+    const char* march_flag = is_arm64 ? "-mcpu=native" : "-march=native";
+#else
+    const char* default_cxx = "g++";
+    const char* march_flag = "-march=native";
+#endif
+    const char* env_cxx = std::getenv("CXX");
+    const std::string cxx_bin = (env_cxx && *env_cxx != '\0') ? std::string(env_cxx) : std::string(default_cxx);
     std::vector<std::string> compile_args = {
-        "g++", "-O3", "-std=c++20", "-Wall", "-Wextra", "-Wno-unused-function", "-march=native",
+        cxx_bin, "-O3", "-std=c++20", "-Wall", "-Wextra", "-Wno-unused-function", march_flag,
         tmp_src, "-o", tmp_bin
     };
+#if defined(__linux__)
     if (caps.has_rdtscp) compile_args.push_back("-pthread");
+#endif
 
     {
         std::ostringstream cmd;
@@ -977,13 +1237,16 @@ NativeBenchReport run_native_benchmark(
     }
     rep.compiled = true;
 
-    const ObjdumpAudit oa = audit_binary_objdump(tmp_bin);
+    const DisasmAuditResult oa = audit_binary_disasm(tmp_bin, is_arm64);
     if (oa.available) {
         rep.objdump_available = true;
+        rep.disasm_tool = oa.tool_name;
         rep.ref_insn_count = oa.ref_insns;
         rep.synth_insn_count = oa.synth_insns;
         rep.key_simd_opcode = oa.key_simd_opcode;
         rep.objdump_zen4_trap_clean = oa.zen4_trap_clean;
+        rep.doit_dit_subset_clean = oa.doit_dit_subset_clean;
+        rep.flagged_insns = oa.flagged_insns;
     }
 
     const ProcOutput run = run_exec_capture({tmp_bin});

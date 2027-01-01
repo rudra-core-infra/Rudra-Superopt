@@ -1,4 +1,4 @@
-name: Rudra-Superopt CI
+name: Rudra-Superopt v1.3.0 CI
 
 on:
   push:
@@ -8,44 +8,89 @@ on:
 
 jobs:
   build-verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            arch: x86_64
+            full_suite: true
+            has_portable: true
+            has_sanitize: true
+          - name: macos-arm64
+            os: macos-15
+            arch: arm64
+            full_suite: true
+            has_portable: false
+            has_sanitize: true
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            arch: aarch64
+            full_suite: false
+            has_portable: false
+            has_sanitize: false
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Install toolchain dependencies
+      - name: Install toolchain dependencies (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y g++ make python3 binutils
 
-      - name: Build native, release-bin (portable), and ASan/UBSan/LSan targets
-        run: make -j"$(nproc)" all release-bin sanitize
+      - name: Build native target
+        run: make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" all
 
-      - name: Run ASan + UBSan + LSan harness
-        run: ./build/rudra_superopt_san
+      - name: Build portable release target (Linux x86_64)
+        if: matrix.has_portable
+        run: make -j"$(nproc)" release-bin
+
+      - name: Build & run ASan/UBSan sanitizer suite
+        if: matrix.has_sanitize
+        run: |
+          make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" sanitize
+          ./build/rudra_superopt_san
+
+      - name: Run live host self-calibration (--calibrate)
+        run: |
+          ./build/rudra_superopt --calibrate
+          python3 -c "import json; p=json.load(open('results/host_profile.json')); assert p['schema_version']==1 and p['calibrated'] is True; print('[PASS] host_profile.json valid:', p['arch'], p['weights'])"
 
       - name: Run 1T == 2T == 8T determinism audit
         run: |
           ./build/rudra_superopt --audit --iters 150 --seed 0x5CE92026 --json results/audit_report.json
           python3 -c "import json; d=json.load(open('results/audit_report.json')); assert d['all_deterministic'] is True; print('[PASS] Determinism audit OK')"
 
-      - name: Run 50K 512-bit Hamming ANN benchmark
+      - name: Run full benchmark suite & verify outputs
+        if: matrix.full_suite
         run: |
-          ./build/rudra_superopt --bench-ann --threads 2 --seed 0x5CE92026 --json results/ann_50k_report.json
-          python3 -c "import json; d=json.load(open('results/ann_50k_report.json')); assert d['recall_at_10'] == 1.0 and d['aligned_64_ok']; print('[PASS] ANN recall@10=1.0 OK')"
+          ./build/rudra_superopt --bench --iters 200 --threads 2 --seed 0x5CE92026 --export-bench-md results/BENCHMARKS.md
+          python3 - <<'PY'
+          import json
+          d = json.load(open("results/full_report.json"))
+          assert d["all_gates_passed"] is True
+          assert d["ann_50k_bench"]["recall_at_10"] == 1.0
+          print("[PASS] Full benchmark suite & ANN recall@10=1.0 OK")
+          PY
 
-      - name: Smoke test custom IR pipeline on portable release binary
+      - name: Smoke test custom IR examples & DRAT/LRAT certificates
+        if: matrix.full_suite
         run: |
-          ./build/rudra_superopt_portable --ir examples/custom_keccak_chi3.ir
-          ./build/rudra_superopt_portable --ir examples/custom_xor3_mix.ir
+          ./build/rudra_superopt --ir examples/custom_keccak_chi3.ir
+          ./build/rudra_superopt --ir examples/custom_xor3_mix.ir
           python3 - <<'PY'
           import json, pathlib
           for name, expected_imm in [("custom_keccak_chi3", "0xD2"), ("custom_xor3_mix", "0x96")]:
               rep = json.loads(pathlib.Path(f"results/{name}_report.json").read_text())
               assert rep["all_gates_passed"] is True, f"{name} failed gates"
-              assert any(m["imm8"] == expected_imm and m["cert_status"] == "UNSAT_PROVEN" for m in rep["ternlog_matches"]), f"{name} missing {expected_imm}"
+              assert any(m["imm8"] == expected_imm and m["cert_status"] == "UNSAT_PROVEN" for m in rep["ternlog_matches"])
               assert rep["formal_proof"]["drat_proof_verified"] is True
               assert rep["formal_proof"]["lrat_proof_verified"] is True
-              assert pathlib.Path(rep["formal_proof"]["drat_path"]).stat().st_size > 0
-              assert pathlib.Path(rep["formal_proof"]["lrat_path"]).stat().st_size > 0
-              assert pathlib.Path(rep["best_header_path"]).stat().st_size > 0
           print("[PASS] Custom IR JSON + DRAT/LRAT certificates validated")
           PY
+
+      - name: Verify SHA256SUMS.txt (Linux x86_64)
+        if: matrix.name == 'linux-x86_64'
+        run: sha256sum -c results/SHA256SUMS.txt

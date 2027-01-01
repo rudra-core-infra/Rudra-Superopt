@@ -2,6 +2,20 @@
 
 All notable changes to **Rudra-Superopt** are documented in this file.
 
+## [1.3.0] — 2026-12-31 (`Self-Calibrating Cross-ISA + DOIT/DIT Hardware-Contract Edition`)
+- **Pillar 1 — Live Host Self-Calibration (`--calibrate` & `--profile <path>`):**
+  - Added `include/rudra/host_profile.hpp` and `src/host_profile.cpp` with warmed odd-trial micro-probes measuring scalar ALU, SIMD bitwise, GPR↔SIMD crossing penalty, GFNI/GF28, popcnt, and AVX-512BW `vpcompressw`-to-memory stall ratio (strictly guarded to calibration probes; zero trap instructions in emitted kernels).
+  - Strict RFC 8259 JSON parser/validator rejecting malformed, missing-field, zero, negative, out-of-range (`> 1024`), and bad-schema profile files.
+  - Wired `HostProfile` into `EGraph::optimize`, `extract_program_maxsat_report`, `full_report.json`, and `BENCHMARKS.md`. `--bench` auto-calibrates when no `--profile` is supplied; `--audit` uses the canonical deterministic profile unless `--profile` is explicitly passed.
+- **Pillar 2 — TCHES-2025 DOIT/DIT Hardware-Contract Auditor & ARM64 `ScopedDitGuard`:**
+  - Extended disassembly auditor (`objdump` / `llvm-objdump` / `otool -tV`) to flag variable-latency integer division (`div`, `idiv`, `divq`/`idivq`/`divl`/`idivl`/`divw`/`idivw`/`divb`/`idivb`, `udiv`, `sdiv`) and Zen-4 direct-to-memory compress/expand traps (`vpcompressw`, `vpcompressd`, `vpexpandw`, `vpexpandd`).
+  - Records `disasm_tool`, `doit_dit_subset_clean` (`PASS`/`FAIL`/`UNAVAILABLE`), and `flagged_insns` in CLI, JSON, and `BENCHMARKS.md` with honest scope documentation (instruction subset only; never claims x86 `IA32_UARCH_MISC_CTL` MSR control from userland).
+  - Emits header-only ARM64 `ScopedDitGuard` RAII helper (`MRS`/`MSR S3_3_C4_C2_5` + `ISB`) gated by runtime `FEAT_DIT` detection.
+- **Pillar 3 — First-Class ARM64 / Apple Silicon Backend & 3-Silicon CI Matrix:**
+  - Added Linux ARM64 `getauxval(AT_HWCAP)` and macOS `sysctlbyname` detection (`arch`, `os`, `has_neon`, `has_sha3`, `has_pmull`, `has_dit`), ARM64 `cntvct_el0` + `isb` cycle timer, macOS `mach_task_basic_info` RSS reporting, and ARM64 NEON `vcntq_u8` Hamming ANN backend (`arm64-neon-vcnt`).
+  - Updated `Makefile` for cross-platform Linux/macOS x86-64/ARM64 builds and `.github/workflows/ci.yml` to a 3-platform matrix (`ubuntu-latest`, `macos-15`, `ubuntu-24.04-arm`).
+- Kept `include/rudra_verify/` 100% untouched and preserved all 23 Forensic DNA Audit fixes (`F-01`..`F-23`).
+
 ## [1.2.0] — 2026-12-29 (`23/23 Forensic DNA Audit Closed`)
 - **Batch 1 (`F-01`..`F-10`, 2 P0 + 8 P1):**
   - Constant-time `gf28_inv_lanes_ct` and `clmul64_lo_ct` emission matching `Program::eval` bit-for-bit; refuse header emission on unsupported ops or `COUNTEREXAMPLE_FOUND` (`F-01`).

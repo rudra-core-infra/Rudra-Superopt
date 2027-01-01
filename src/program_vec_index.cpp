@@ -20,6 +20,17 @@
 #define RUDRA_HAVE_RUNTIME_SIMD 0
 #endif
 
+#if (defined(__aarch64__) || defined(__arm64__)) && defined(__ARM_NEON) && !defined(PORTABLE)
+#include <arm_neon.h>
+#define RUDRA_HAVE_ARM64_NEON 1
+#else
+#define RUDRA_HAVE_ARM64_NEON 0
+#endif
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+
 namespace rudra {
 
 bool runtime_supports_avx512_vpopcntdq() noexcept {
@@ -46,6 +57,10 @@ PopcntBackend select_popcnt_backend(const CpuCapabilities& caps) noexcept {
     if (caps.has_avx2 && runtime_supports_avx2()) {
         return PopcntBackend::AVX2;
     }
+#elif RUDRA_HAVE_ARM64_NEON
+    if (caps.has_neon) {
+        return PopcntBackend::ARM64_NEON_VCNT;
+    }
 #else
     (void)caps;
 #endif
@@ -57,6 +72,7 @@ const char* popcnt_backend_name(PopcntBackend b) noexcept {
         case PopcntBackend::SCALAR_FALLBACK: return "portable-std-popcount";
         case PopcntBackend::AVX2: return "avx2-nibble-lut";
         case PopcntBackend::AVX512_VPOPCNTDQ: return "avx512-vpopcntdq";
+        case PopcntBackend::ARM64_NEON_VCNT: return "arm64-neon-vcnt";
     }
     return "unknown";
 }
@@ -227,6 +243,42 @@ static void scan_topk_portable_impl(
     }
 }
 
+#if RUDRA_HAVE_ARM64_NEON
+static inline uint32_t hamming512_neon_impl(const uint64_t* a, const uint64_t* b) noexcept {
+    const uint8x16_t x0 = vreinterpretq_u8_u64(veorq_u64(vld1q_u64(a + 0), vld1q_u64(b + 0)));
+    const uint8x16_t x1 = vreinterpretq_u8_u64(veorq_u64(vld1q_u64(a + 2), vld1q_u64(b + 2)));
+    const uint8x16_t x2 = vreinterpretq_u8_u64(veorq_u64(vld1q_u64(a + 4), vld1q_u64(b + 4)));
+    const uint8x16_t x3 = vreinterpretq_u8_u64(veorq_u64(vld1q_u64(a + 6), vld1q_u64(b + 6)));
+    const uint16x8_t s01 = vaddq_u16(vpaddlq_u8(vcntq_u8(x0)), vpaddlq_u8(vcntq_u8(x1)));
+    const uint16x8_t s23 = vaddq_u16(vpaddlq_u8(vcntq_u8(x2)), vpaddlq_u8(vcntq_u8(x3)));
+    const uint64x2_t sum = vpaddlq_u32(vpaddlq_u16(vaddq_u16(s01, s23)));
+    return static_cast<uint32_t>(vgetq_lane_u64(sum, 0) + vgetq_lane_u64(sum, 1));
+}
+
+static void scan_topk_neon_impl(
+    const Fingerprint512* db,
+    std::size_t n,
+    const Fingerprint512& query,
+    TopKScratch& scratch) noexcept {
+    const uint64x2_t q0 = vld1q_u64(query.words.data() + 0);
+    const uint64x2_t q1 = vld1q_u64(query.words.data() + 2);
+    const uint64x2_t q2 = vld1q_u64(query.words.data() + 4);
+    const uint64x2_t q3 = vld1q_u64(query.words.data() + 6);
+    for (std::size_t i = 0U; i < n; ++i) {
+        const uint64_t* r = db[i].words.data();
+        const uint8x16_t x0 = vreinterpretq_u8_u64(veorq_u64(q0, vld1q_u64(r + 0)));
+        const uint8x16_t x1 = vreinterpretq_u8_u64(veorq_u64(q1, vld1q_u64(r + 2)));
+        const uint8x16_t x2 = vreinterpretq_u8_u64(veorq_u64(q2, vld1q_u64(r + 4)));
+        const uint8x16_t x3 = vreinterpretq_u8_u64(veorq_u64(q3, vld1q_u64(r + 6)));
+        const uint16x8_t s01 = vaddq_u16(vpaddlq_u8(vcntq_u8(x0)), vpaddlq_u8(vcntq_u8(x1)));
+        const uint16x8_t s23 = vaddq_u16(vpaddlq_u8(vcntq_u8(x2)), vpaddlq_u8(vcntq_u8(x3)));
+        const uint64x2_t sum = vpaddlq_u32(vpaddlq_u16(vaddq_u16(s01, s23)));
+        const uint32_t d = static_cast<uint32_t>(vgetq_lane_u64(sum, 0) + vgetq_lane_u64(sum, 1));
+        scratch.push(d, static_cast<uint32_t>(i));
+    }
+}
+#endif
+
 uint32_t hamming512_avx2(const Fingerprint512& a, const Fingerprint512& b) noexcept {
 #if RUDRA_HAVE_RUNTIME_SIMD
     if (runtime_supports_avx2()) {
@@ -245,12 +297,22 @@ uint32_t hamming512_avx512(const Fingerprint512& a, const Fingerprint512& b) noe
     return hamming512_portable(a, b);
 }
 
+uint32_t hamming512_neon(const Fingerprint512& a, const Fingerprint512& b) noexcept {
+#if RUDRA_HAVE_ARM64_NEON
+    return hamming512_neon_impl(a.words.data(), b.words.data());
+#else
+    return hamming512_portable(a, b);
+#endif
+}
+
 uint32_t hamming512_dispatch(const Fingerprint512& a, const Fingerprint512& b, PopcntBackend backend) noexcept {
     switch (backend) {
         case PopcntBackend::AVX512_VPOPCNTDQ:
             return hamming512_avx512(a, b);
         case PopcntBackend::AVX2:
             return hamming512_avx2(a, b);
+        case PopcntBackend::ARM64_NEON_VCNT:
+            return hamming512_neon(a, b);
         case PopcntBackend::SCALAR_FALLBACK:
             return hamming512_portable(a, b);
     }
@@ -278,6 +340,12 @@ void FlatHammingAnnIndex::query_top_k(
         scan_topk_avx512_impl(db, n, query, scratch);
     } else if (backend == PopcntBackend::AVX2 && runtime_supports_avx2()) {
         scan_topk_avx2_impl(db, n, query, scratch);
+    } else {
+        scan_topk_portable_impl(db, n, query, scratch);
+    }
+#elif RUDRA_HAVE_ARM64_NEON
+    if (backend == PopcntBackend::ARM64_NEON_VCNT) {
+        scan_topk_neon_impl(db, n, query, scratch);
     } else {
         scan_topk_portable_impl(db, n, query, scratch);
     }
@@ -363,6 +431,15 @@ ProcMemInfo read_proc_self_mem() noexcept {
         if (got_rss && got_hwm) break;
     }
     info.available = got_rss || got_hwm;
+#elif defined(__APPLE__)
+    mach_task_basic_info_data_t task_info_data{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  reinterpret_cast<task_info_t>(&task_info_data), &count) == KERN_SUCCESS) {
+        info.vm_rss_mib = static_cast<double>(task_info_data.resident_size) / (1024.0 * 1024.0);
+        info.vm_hwm_mib = static_cast<double>(task_info_data.resident_size_max) / (1024.0 * 1024.0);
+        info.available = true;
+    }
 #endif
     return info;
 }

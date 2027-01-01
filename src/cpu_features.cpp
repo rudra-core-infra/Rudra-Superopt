@@ -11,6 +11,16 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#if defined(__aarch64__) || defined(__arm64__)
+#include <sys/auxv.h>
+#if __has_include(<asm/hwcap.h>)
+#include <asm/hwcap.h>
+#endif
+#endif
+#endif
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -43,6 +53,32 @@ std::string read_cpuinfo_field(const char* key) {
     return {};
 }
 
+#if defined(__APPLE__)
+std::string read_sysctl_string(const char* name) {
+    std::size_t len = 0;
+    if (sysctlbyname(name, nullptr, &len, nullptr, 0) != 0 || len == 0) {
+        return {};
+    }
+    std::string buf(len, '\0');
+    if (sysctlbyname(name, buf.data(), &len, nullptr, 0) != 0) {
+        return {};
+    }
+    while (!buf.empty() && (buf.back() == '\0' || buf.back() == '\n' || buf.back() == '\r')) {
+        buf.pop_back();
+    }
+    return buf;
+}
+
+bool read_sysctl_bool(const char* name) noexcept {
+    int val = 0;
+    std::size_t len = sizeof(val);
+    if (sysctlbyname(name, &val, &len, nullptr, 0) != 0) {
+        return false;
+    }
+    return val != 0;
+}
+#endif
+
 #if defined(PORTABLE) && (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 uint64_t read_xcr0_u64() noexcept {
     uint32_t eax = 0U;
@@ -70,7 +106,7 @@ bool os_supports_avx_state(bool require_zmm) noexcept {
 }
 #endif
 
-#if defined(PORTABLE)
+#if defined(PORTABLE) && (defined(__x86_64__) || defined(_M_X64))
 bool cpuinfo_has_flag(const char* flag) {
     std::ifstream ifs("/proc/cpuinfo");
     if (!ifs.is_open()) {
@@ -101,8 +137,34 @@ bool cpuinfo_has_flag(const char* flag) {
 
 CpuCapabilities detect_cpu_capabilities() {
     CpuCapabilities caps;
+
+#if defined(__x86_64__) || defined(_M_X64)
+    caps.arch = "x86_64";
+#elif defined(__aarch64__) || defined(__arm64__)
+    caps.arch = "arm64";
+#else
+    caps.arch = "generic";
+#endif
+
+#if defined(__linux__)
+    caps.os = "linux";
+#elif defined(__APPLE__)
+    caps.os = "macos";
+#else
+    caps.os = "other";
+#endif
+
     caps.vendor = read_cpuinfo_field("vendor_id");
     caps.brand = read_cpuinfo_field("model name");
+
+#if defined(__APPLE__)
+    if (caps.brand.empty()) {
+        caps.brand = read_sysctl_string("machdep.cpu.brand_string");
+    }
+    if (caps.vendor.empty() && caps.arch == "arm64") {
+        caps.vendor = "Apple";
+    }
+#endif
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
     unsigned int eax = 0;
@@ -174,21 +236,61 @@ CpuCapabilities detect_cpu_capabilities() {
     if (__get_cpuid(0x80000001U, &ext_eax, &ext_ebx, &ext_ecx, &ext_edx)) {
         caps.has_rdtscp = ((ext_edx & (1U << 27U)) != 0U);
     }
+#elif defined(__aarch64__) || defined(__arm64__)
+#if defined(__linux__)
+    const unsigned long hwcap = getauxval(AT_HWCAP);
+#ifdef HWCAP_ASIMD
+    caps.has_neon = (hwcap & HWCAP_ASIMD) != 0UL;
 #else
-    (void)cpuinfo_has_flag;
+    caps.has_neon = (hwcap & (1UL << 1U)) != 0UL;
+#endif
+#ifdef HWCAP_PMULL
+    caps.has_pmull = (hwcap & HWCAP_PMULL) != 0UL;
+#else
+    caps.has_pmull = (hwcap & (1UL << 4U)) != 0UL;
+#endif
+#ifdef HWCAP_SHA3
+    caps.has_sha3 = (hwcap & HWCAP_SHA3) != 0UL;
+#else
+    caps.has_sha3 = (hwcap & (1UL << 17U)) != 0UL;
+#endif
+#ifdef HWCAP_DIT
+    caps.has_dit = (hwcap & HWCAP_DIT) != 0UL;
+#else
+    caps.has_dit = (hwcap & (1UL << 24U)) != 0UL;
+#endif
+    if (caps.vendor.empty()) {
+        caps.vendor = read_cpuinfo_field("CPU implementer");
+    }
+    if (caps.brand.empty()) {
+        caps.brand = read_cpuinfo_field("Hardware");
+    }
+#elif defined(__APPLE__)
+    caps.has_neon = read_sysctl_bool("hw.optional.neon") || true;
+    caps.has_sha3 = read_sysctl_bool("hw.optional.arm.FEAT_SHA3");
+    caps.has_pmull = read_sysctl_bool("hw.optional.arm.FEAT_PMULL");
+    caps.has_dit = read_sysctl_bool("hw.optional.arm.FEAT_DIT");
+#endif
+    caps.has_rdtscp = true; // ARMv8 CNTVCT_EL0 architectural counter
 #endif
 
     if (caps.vendor.empty()) {
         caps.vendor = "Unknown";
     }
     if (caps.brand.empty()) {
-        caps.brand = "Unknown x86_64 CPU";
+        caps.brand = "Unknown " + caps.arch + " CPU";
     }
 
     caps.is_zen4_like = (caps.vendor == "AuthenticAMD") && caps.has_avx512f && caps.has_gfni;
 
 #if defined(PORTABLE)
     caps.active_popcnt_backend = "portable-std-popcount (PORTABLE=1 build)";
+#elif defined(__aarch64__) || defined(__arm64__)
+    if (caps.has_neon) {
+        caps.active_popcnt_backend = "arm64-neon-vcnt";
+    } else {
+        caps.active_popcnt_backend = "portable-std-popcount";
+    }
 #else
     if (caps.has_avx512f && caps.has_vpopcntdq) {
         caps.active_popcnt_backend = "avx512-vpopcntdq";
@@ -204,16 +306,25 @@ CpuCapabilities detect_cpu_capabilities() {
 std::string format_cpu_report(const CpuCapabilities& caps) {
     std::ostringstream oss;
     oss << "=== Rudra-Superopt CPU SIMD Capabilities ===\n";
+    oss << "  Arch / OS       : " << caps.arch << " / " << caps.os << "\n";
     oss << "  Vendor          : " << caps.vendor << "\n";
     oss << "  Model           : " << caps.brand << "\n";
-    oss << "  AVX2            : " << (caps.has_avx2 ? "YES" : "NO") << "\n";
-    oss << "  AVX-512F        : " << (caps.has_avx512f ? "YES" : "NO") << "\n";
-    oss << "  AVX-512BW/VL    : " << ((caps.has_avx512bw && caps.has_avx512vl) ? "YES" : "NO") << "\n";
-    oss << "  GFNI            : " << (caps.has_gfni ? "YES" : "NO") << "\n";
-    oss << "  VPCLMULQDQ      : " << (caps.has_vpclmulqdq ? "YES" : "NO") << "\n";
-    oss << "  VPOPCNTDQ       : " << (caps.has_vpopcntdq ? "YES" : "NO") << "\n";
-    oss << "  RDTSCP          : " << (caps.has_rdtscp ? "YES" : "NO") << "\n";
-    oss << "  Zen-4 Class     : " << (caps.is_zen4_like ? "YES (AuthenticAMD+AVX512+GFNI)" : "NO (non-Zen4 host)") << "\n";
+    if (caps.arch == "arm64") {
+        oss << "  NEON (ASIMD)    : " << (caps.has_neon ? "YES" : "NO") << "\n";
+        oss << "  FEAT_SHA3       : " << (caps.has_sha3 ? "YES" : "NO") << "\n";
+        oss << "  FEAT_PMULL      : " << (caps.has_pmull ? "YES" : "NO") << "\n";
+        oss << "  FEAT_DIT        : " << (caps.has_dit ? "YES" : "NO") << "\n";
+        oss << "  CNTVCT_EL0      : " << (caps.has_rdtscp ? "YES" : "NO") << "\n";
+    } else {
+        oss << "  AVX2            : " << (caps.has_avx2 ? "YES" : "NO") << "\n";
+        oss << "  AVX-512F        : " << (caps.has_avx512f ? "YES" : "NO") << "\n";
+        oss << "  AVX-512BW/VL    : " << ((caps.has_avx512bw && caps.has_avx512vl) ? "YES" : "NO") << "\n";
+        oss << "  GFNI            : " << (caps.has_gfni ? "YES" : "NO") << "\n";
+        oss << "  VPCLMULQDQ      : " << (caps.has_vpclmulqdq ? "YES" : "NO") << "\n";
+        oss << "  VPOPCNTDQ       : " << (caps.has_vpopcntdq ? "YES" : "NO") << "\n";
+        oss << "  RDTSCP          : " << (caps.has_rdtscp ? "YES" : "NO") << "\n";
+        oss << "  Zen-4 Class     : " << (caps.is_zen4_like ? "YES (AuthenticAMD+AVX512+GFNI)" : "NO (non-Zen4 host)") << "\n";
+    }
     oss << "  Popcnt Backend  : " << caps.active_popcnt_backend << "\n";
     return oss.str();
 }
@@ -237,6 +348,17 @@ uint64_t read_tsc_serialized(bool allow_rdtscp) noexcept {
                      :
                      : "memory");
         return (static_cast<uint64_t>(hi) << 32U) | static_cast<uint64_t>(lo);
+    }
+#elif (defined(__aarch64__) || defined(__arm64__)) && (defined(__GNUC__) || defined(__clang__))
+    if (allow_rdtscp) {
+        uint64_t cnt = 0ULL;
+        asm volatile("isb\n\t"
+                     "mrs %0, cntvct_el0\n\t"
+                     "isb"
+                     : "=r"(cnt)
+                     :
+                     : "memory");
+        return cnt;
     }
 #else
     (void)allow_rdtscp;

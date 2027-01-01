@@ -9,6 +9,7 @@
 #include "maxsat_extractor.hpp"
 #include "native_bench.hpp"
 #include "program_vec_index.hpp"
+#include "rudra/host_profile.hpp"
 #include "rudra_verify/rudra_sat_apex_engine.hpp"
 #include "search_oracle.hpp"
 #include "ternlog_synth.hpp"
@@ -1106,6 +1107,217 @@ void test_batch2_fixes() {
     }
 }
 
+void test_v130_features() {
+    const CpuCapabilities caps = detect_cpu_capabilities();
+
+    // 1. --calibrate -> JSON write -> --profile round-trip load.
+    {
+        const HostProfile live = calibrate_host_profile(caps, 5U);
+        std::string err;
+        check(validate_host_profile(live, err), "v1.3.0 live calibrated HostProfile must validate");
+        check(live.schema_version == 1U && live.calibrated && live.profile_source == "live_microprobe",
+              "v1.3.0 calibrated HostProfile metadata mismatch");
+        check(!live.arch.empty() && !live.os.empty(), "v1.3.0 HostProfile arch/os must be non-empty");
+
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+        char tmpl[] = "/tmp/rudra_prof_XXXXXX";
+        char* dptr = mkdtemp(tmpl);
+        check(dptr != nullptr, "v1.3.0 mkdtemp for profile round-trip must succeed");
+        const std::filesystem::path tmp_dir(dptr);
+        const std::string ppath = (tmp_dir / "host_profile.json").string();
+        check(write_host_profile_json(live, ppath, err), "v1.3.0 write_host_profile_json must succeed");
+
+        HostProfile loaded;
+        check(load_host_profile_json(ppath, loaded, err), "v1.3.0 load_host_profile_json must succeed");
+        check(loaded.schema_version == live.schema_version &&
+                  loaded.arch == live.arch &&
+                  loaded.os == live.os &&
+                  loaded.scalar_alu_cost == live.scalar_alu_cost &&
+                  loaded.simd_bitwise_cost == live.simd_bitwise_cost &&
+                  loaded.gpr_simd_cross_penalty == live.gpr_simd_cross_penalty &&
+                  loaded.gfni_or_gf28_cost == live.gfni_or_gf28_cost &&
+                  loaded.popcnt_simd_cost == live.popcnt_simd_cost &&
+                  loaded.trap_vpcompressw_detected == live.trap_vpcompressw_detected,
+              "v1.3.0 HostProfile JSON round-trip must preserve exact weights and flags");
+
+        // 2. Strict rejection of malformed, missing-field, zero, negative, out-of-range, and bad-schema JSON.
+        auto write_and_expect_reject = [&](const char* name, const std::string& content, const char* msg) {
+            const std::string fp = (tmp_dir / name).string();
+            {
+                std::ofstream ofs(fp, std::ios::binary | std::ios::trunc);
+                ofs << content;
+            }
+            HostProfile bad_hp;
+            std::string bad_err;
+            check(!load_host_profile_json(fp, bad_hp, bad_err), msg);
+            check(!bad_err.empty(), "v1.3.0 rejected profile must provide non-empty error");
+        };
+
+        const std::string valid_base =
+            "{\n"
+            "  \"schema_version\": 1,\n"
+            "  \"arch\": \"x86_64\",\n"
+            "  \"os\": \"linux\",\n"
+            "  \"cpu_vendor\": \"Test\",\n"
+            "  \"cpu_brand\": \"Test CPU\",\n"
+            "  \"calibrated\": true,\n"
+            "  \"profile_source\": \"live_microprobe\",\n"
+            "  \"isa\": {\"avx2\": true, \"avx512f\": false, \"avx512vl\": false, \"avx512bw\": false, "
+            "\"gfni\": false, \"vpclmulqdq\": false, \"vpopcntdq\": false, \"neon\": false, "
+            "\"sha3\": false, \"pmull\": false, \"dit\": false},\n"
+            "  \"raw_ticks\": {\"scalar_alu\": 1.0, \"simd_bitwise\": 1.0, \"gpr_simd_cross\": 2.0, "
+            "\"gfni_or_gf28\": 3.0, \"popcnt_simd\": 2.0, \"vpcompressw_ratio\": 1.0},\n"
+            "  \"weights\": {\"scalar_alu_cost\": 2, \"simd_bitwise_cost\": 1, "
+            "\"gpr_simd_cross_penalty\": 6, \"gfni_or_gf28_cost\": 3, \"popcnt_simd_cost\": 2},\n"
+            "  \"trap_vpcompressw_detected\": false\n"
+            "}\n";
+        HostProfile sanity_hp;
+        check(write_host_profile_json(live, (tmp_dir / "sanity.json").string(), err), "sanity write");
+        std::string valid_actual;
+        {
+            std::ifstream ifs((tmp_dir / "sanity.json").string(), std::ios::binary);
+            valid_actual.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        }
+        auto replace_once = [](std::string s, const std::string& from, const std::string& to) {
+            const std::size_t pos = s.find(from);
+            if (pos != std::string::npos) s.replace(pos, from.size(), to);
+            return s;
+        };
+
+        write_and_expect_reject("malformed.json", "{not valid json", "v1.3.0 malformed JSON must be rejected");
+        write_and_expect_reject("missing_field.json",
+                                replace_once(valid_actual, "\"scalar_alu_cost\"", "\"missing_scalar\""),
+                                "v1.3.0 missing required weight field must be rejected");
+        write_and_expect_reject("zero_weight.json",
+                                replace_once(valid_actual, "\"scalar_alu_cost\": " + std::to_string(live.scalar_alu_cost),
+                                             "\"scalar_alu_cost\": 0"),
+                                "v1.3.0 zero weight must be rejected");
+        write_and_expect_reject("neg_weight.json",
+                                replace_once(valid_actual, "\"gpr_simd_cross_penalty\": " + std::to_string(live.gpr_simd_cross_penalty),
+                                             "\"gpr_simd_cross_penalty\": -4"),
+                                "v1.3.0 negative weight must be rejected");
+        write_and_expect_reject("oob_weight.json",
+                                replace_once(valid_actual, "\"popcnt_simd_cost\": " + std::to_string(live.popcnt_simd_cost),
+                                             "\"popcnt_simd_cost\": 2048"),
+                                "v1.3.0 out-of-range weight (>1024) must be rejected");
+        write_and_expect_reject("bad_schema.json",
+                                replace_once(valid_actual, "\"schema_version\": 1", "\"schema_version\": 99"),
+                                "v1.3.0 unsupported schema_version must be rejected");
+        (void)valid_base;
+        (void)sanity_hp;
+
+        std::error_code rm_ec;
+        std::filesystem::remove_all(tmp_dir, rm_ec);
+#endif
+    }
+
+    // 3. Deterministic Rc2MaxSatEngine lowering flip between low and high GPR<->SIMD crossing penalty.
+    {
+        const KernelSpec kec = make_kernel("keccak_chi_row64");
+        HostProfile low_cross = canonical_host_profile(caps);
+        low_cross.scalar_alu_cost = 2U;
+        low_cross.simd_bitwise_cost = 1U;
+        low_cross.gpr_simd_cross_penalty = 1U;
+
+        HostProfile high_cross = low_cross;
+        high_cross.gpr_simd_cross_penalty = 16U;
+
+        const MaxSatExtractResult r_low = extract_program_maxsat_report(kec.ir, false, 6U, 5.0, &low_cross);
+        const MaxSatExtractResult r_high = extract_program_maxsat_report(kec.ir, false, 6U, 5.0, &high_cross);
+        check(r_low.maxsat_optimal && r_high.maxsat_optimal,
+              "v1.3.0 MaxSAT lowering flip runs must both prove optimality");
+        check(!r_low.prefer_scalar_gpr_over_xmm,
+              "v1.3.0 low gpr_simd_cross_penalty must allow VPTERNLOGQ lowering");
+        check(r_high.prefer_scalar_gpr_over_xmm,
+              "v1.3.0 high gpr_simd_cross_penalty must keep pure GPR lowering");
+        check(r_low.maxsat_exact_cost < r_high.maxsat_exact_cost,
+              "v1.3.0 low crossing penalty exact cost must be strictly lower than high");
+    }
+
+    // 4. TCHES-2025 DOIT/DIT disassembly auditor tests (x86-64 objdump + ARM64 otool/objdump).
+    {
+        const std::string bad_x86 =
+            "0000000000001000 <bench_ref_kernel>:\n"
+            "  1000: 48 31 f7   xor %rsi,%rdi\n"
+            "  1003: c3         ret\n"
+            "0000000000001100 <bench_synth_kernel>:\n"
+            "  1100: 48 f7 f6   div %rsi\n"
+            "  1103: 48 f7 fe   idiv %rsi\n"
+            "  1106: 62 f2 7d 48 63 07  vpcompressw %zmm0,(%rdi){%k1}\n"
+            "  110c: c3         ret\n";
+        const DisasmAuditResult bx = audit_disassembly_text(bad_x86, "objdump", false);
+        check(bx.doit_dit_subset_clean == "FAIL" && !bx.zen4_trap_clean && bx.flagged_insns.size() >= 3U,
+              "v1.3.0 DOIT auditor must FAIL on div, idiv, and vpcompressw");
+
+        const std::string bad_arm =
+            "0000000000002000 <bench_ref_kernel>:\n"
+            "  2000: ca010000  eor x0, x0, x1\n"
+            "  2004: d65f03c0  ret\n"
+            "0000000000002100 <bench_synth_kernel>:\n"
+            "  2100: 9ac10800  udiv x0, x0, x1\n"
+            "  2104: 9ac10c00  sdiv x0, x0, x1\n"
+            "  2108: d65f03c0  ret\n";
+        const DisasmAuditResult ba = audit_disassembly_text(bad_arm, "llvm-objdump", true);
+        check(ba.doit_dit_subset_clean == "FAIL" && ba.flagged_insns.size() >= 2U,
+              "v1.3.0 DIT auditor must FAIL on ARM64 udiv and sdiv");
+
+        const std::string clean_x86 =
+            "0000000000003000 <bench_ref_kernel>:\n"
+            "  3000: 48 31 f7   xor %rsi,%rdi\n"
+            "  3003: c3         ret\n"
+            "0000000000003100 <bench_synth_kernel>:\n"
+            "  3100: 62 f3 fd 48 ce c1 00  vgf2p8affineqb $0x0,%zmm1,%zmm0,%zmm0\n"
+            "  3107: 62 f3 ed 48 25 c2 d2  vpternlogq $0xd2,%zmm2,%zmm2,%zmm0\n"
+            "  310e: c3         ret\n";
+        const DisasmAuditResult cx = audit_disassembly_text(clean_x86, "objdump", false);
+        check(cx.doit_dit_subset_clean == "PASS" && cx.zen4_trap_clean && cx.flagged_insns.empty(),
+              "v1.3.0 DOIT auditor must PASS clean vgf2p8affineqb + vpternlogq listing");
+
+        const std::string clean_arm =
+            "_bench_ref_kernel:\n"
+            "  0000000000004000\teor\tx0, x0, x1\n"
+            "  0000000000004004\tret\n"
+            "_bench_synth_kernel:\n"
+            "  0000000000004100\tbcax.16b\tv0, v0, v1, v2\n"
+            "  0000000000004104\teor3.16b\tv0, v0, v1, v2\n"
+            "  0000000000004108\tret\n";
+        const DisasmAuditResult ca = audit_disassembly_text(clean_arm, "otool", true);
+        check(ca.doit_dit_subset_clean == "PASS" && ca.zen4_trap_clean && ca.flagged_insns.empty(),
+              "v1.3.0 DIT auditor must PASS clean ARM64 bcax + eor3 otool listing");
+    }
+
+    // 5. Cross-arch popcount & ANN exact parity against scalar portable reference.
+    {
+        SplitMix64 rng(0xC05515A1ULL);
+        for (int t = 0; t < 64; ++t) {
+            Fingerprint512 a, b;
+            for (std::size_t w = 0U; w < 8U; ++w) {
+                a.words[w] = rng.next();
+                b.words[w] = rng.next();
+            }
+            const uint32_t d_ref = hamming512_portable(a, b);
+            check(hamming512_neon(a, b) == d_ref, "v1.3.0 hamming512_neon must match portable");
+            check(hamming512_dispatch(a, b, PopcntBackend::ARM64_NEON_VCNT) == d_ref,
+                  "v1.3.0 ARM64_NEON_VCNT dispatch must match portable");
+            check(hamming512_dispatch(a, b, select_popcnt_backend(caps)) == d_ref,
+                  "v1.3.0 active host popcnt backend must match portable");
+        }
+        FlatHammingAnnIndex idx(129U);
+        idx.resize(129U);
+        for (std::size_t i = 0U; i < 129U; ++i) {
+            for (std::size_t w = 0U; w < 8U; ++w) idx.data()[i].words[w] = rng.next();
+        }
+        Fingerprint512 q = idx.data()[73];
+        TopKScratch sc_ref, sc_neon;
+        idx.query_top_k(q, 10U, PopcntBackend::SCALAR_FALLBACK, sc_ref);
+        idx.query_top_k(q, 10U, PopcntBackend::ARM64_NEON_VCNT, sc_neon);
+        check(sc_ref.size == sc_neon.size, "v1.3.0 ANN NEON vs scalar size parity");
+        for (std::size_t r = 0U; r < sc_ref.size; ++r) {
+            check(sc_ref.heap[r] == sc_neon.heap[r], "v1.3.0 ANN NEON vs scalar top-10 exact parity");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1124,8 +1336,9 @@ int main() {
         test_v110_ir_parser_and_custom_pipeline();
         test_batch1_fixes();
         test_batch2_fixes();
+        test_v130_features();
         test_determinism_1t_2t_8t();
-        std::cout << "[PASS] All " << g_checks << " Rudra-Superopt v1.2.0 sanitizer checks succeeded.\n";
+        std::cout << "[PASS] All " << g_checks << " Rudra-Superopt v1.3.0 sanitizer checks succeeded.\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "[FAIL] " << ex.what() << "\n";

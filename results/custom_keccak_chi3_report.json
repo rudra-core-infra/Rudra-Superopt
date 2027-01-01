@@ -1,5 +1,5 @@
 {
-  "engine": "Rudra-Superopt v1.1.0 (HN/Crypto Red-Team Hardened)",
+  "engine": "Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)",
   "mode": "custom_ir",
   "ir_path": "examples/custom_keccak_chi3.ir",
   "kernel": "custom_keccak_chi3",
@@ -64,17 +64,17 @@
   },
   "dudect": {
     "samples_per_class": 2048,
-    "mean_class_a_cycles": 40.684,
-    "mean_class_b_cycles": 37.775,
-    "t_statistic": 0.9155,
-    "final_abs_t": 0.9155,
-    "max_abs_t": 1.647,
+    "mean_class_a_cycles": 159.851,
+    "mean_class_b_cycles": 158.844,
+    "t_statistic": 0.2632,
+    "final_abs_t": 0.2632,
+    "max_abs_t": 5.5506,
     "threshold": 4.5,
     "outlier_cropping_applied": false,
-    "pass_no_leak": true,
-    "verdict": "PASS_NO_STATISTICAL_LEAK"
+    "pass_no_leak": false,
+    "verdict": "INCONCLUSIVE_JITTER_OR_LEAK"
   },
   "best_header_path": "results/best_custom_keccak_chi3.hpp",
-  "header_sha256": "54ce325467b6e6e5b15e91c280f00beb68241637ccb8a7810857a4af1a52b66d",
+  "header_sha256": "dab1f7d2859e9759204b42acbde6558acb9758ee489894aab0bd18428bb04ba2",
   "all_gates_passed": true
 }

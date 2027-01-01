@@ -43,6 +43,8 @@ struct EGraphResult {
     EGraphStats stats;
 };
 
+struct HostProfile;
+
 class EGraph {
 public:
     EGraph() = default;
@@ -55,9 +57,9 @@ public:
 
     uint32_t import_program(const Program& p, std::vector<uint32_t>& out_eclasses);
     EGraphStats saturate(uint32_t max_iters = 6, uint32_t max_nodes = 4096);
-    Program extract(const Program& orig_meta, const std::vector<uint32_t>& root_eclasses) const;
+    Program extract(const Program& orig_meta, const std::vector<uint32_t>& root_eclasses, const HostProfile* profile = nullptr) const;
 
-    static EGraphResult optimize(const Program& p, uint32_t max_iters = 6);
+    static EGraphResult optimize(const Program& p, uint32_t max_iters = 6, const HostProfile* profile = nullptr);
 
 private:
     struct EClass {
@@ -66,7 +68,7 @@ private:
     };
 
     ENode canonicalize(ENode n) const noexcept;
-    uint32_t node_cost(const ENode& n) const noexcept;
+    uint32_t node_cost(const ENode& n, const HostProfile* profile = nullptr) const noexcept;
     bool is_const_class(uint32_t cid, uint64_t& val_out) const noexcept;
     void apply_rules_pass(uint32_t max_nodes, uint32_t& applied);
 
