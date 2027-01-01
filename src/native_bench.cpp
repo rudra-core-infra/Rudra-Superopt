@@ -747,7 +747,7 @@ std::string emit_vector_kernel_header(
 
 namespace {
 
-std::string build_native_bench_source(
+[[maybe_unused]] std::string build_native_bench_source(
     std::string_view kernel_id,
     const std::string& synth_header_abs,
     const CpuCapabilities& caps,
