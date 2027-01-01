@@ -1,51 +1,37 @@
-# Rudra-Superopt v2.0.0 (`Hostile-PhD-Proof Full-Primitive + C-Frontend + External drat-trim`)
+# Rudra-Superopt (`v2.0.0`)
 
-> **Research / Superoptimizer Engine — NOT FIPS-validated cryptographic software.** Do not deploy synthesized or reference kernels as certified cryptographic modules without independent formal, side-channel, and platform audits.
+[[https://github.com/rudra-core-infra/Rudra-Superopt/actions/workflows/ci.yml/badge.svg]](https://github.com/rudra-core-infra/Rudra-Superopt/actions/workflows/ci.yml)
+[[https://img.shields.io/github/v/release/rudra-core-infra/Rudra-Superopt]](https://github.com/rudra-core-infra/Rudra-Superopt/releases/tag/v2.0.0)
+[[https://img.shields.io/badge/C%2B%2B-20-blue.svg]](https://en.cppreference.com/w/cpp/20)
+[[https://img.shields.io/badge/silicon-x86__64%20%7C%20Apple%20Silicon%20arm64%20%7C%20Linux%20aarch64-informational.svg]](https://github.com/rudra-core-infra/Rudra-Superopt/actions)
+[[https://img.shields.io/badge/drat--trim-13%2F13%20s%20VERIFIED-brightgreen.svg]](results/proofs/)
+[[https://img.shields.io/badge/ASan%2BUBSan%2BLSan-1%2C805%2F1%2C805%20PASS-brightgreen.svg]](tests/)
+[[https://img.shields.io/badge/license-AGPL--3.0%20%2B%20Commercial-orange.svg]](LICENSE)
 
-A standalone, zero-external-dependency **C++20** constant-time x86-64 (AMD Zen 4) & ARM64 (Apple Silicon / Linux AArch64) kernel superoptimizer fusing:
-- **Stage 1 — Algebraic E-Graph Saturation & Critical-Path Scheduling** (`include/egraph.hpp`, `src/egraph.cpp`, `include/rudra/scheduler.hpp`, `src/scheduler.cpp`)
-- **Stage 2 — BitStrata-Style 512-bit Binary Hamming ANN + Exact RC2 Weighted Partial MaxSAT Extraction** (`include/program_vec_index.hpp`, `src/program_vec_index.cpp`, `include/maxsat_extractor.hpp`, `src/maxsat_extractor.cpp`)
-  - Contiguous `alignas(64)` 64-byte-per-state fingerprint table (1 exact cache line per program state)
-  - Runtime-guarded 4-way unrolled AVX-512 `VPOPCNTDQ` + `_mm_prefetch`, AVX2 nibble-LUT, ARM64 NEON `vcntq_u8` (`arm64-neon-vcnt`), and portable `std::popcount` fallback
-  - Zero-allocation top-K queries via `alignas(128)` per-thread scratch heaps and deterministic `(hamming_dist, program_id)` tie-breaking
-- **Stage 3 — Constant-Time & DOIT/DIT Hardware-Contract Gate + Spill Audit** (`include/ct_gate.hpp`, `src/ct_gate.cpp`, `src/native_bench.cpp`) — rejects secret branches, secret-indexed LUTs, integer division, and `vpcompressw`/`vpcompressd`/`vpexpandw`/`vpexpandd` traps; audits disassembly via `objdump` / `llvm-objdump` / `otool -tV` with `stack_spills_est` and emits ARM64 `ScopedDitGuard`
-- **Stage 4 — Full Production NIST Primitives (`--bench-full-nist`) + Live Host Self-Calibration (`--calibrate` / `--profile`) + Native `-O3` Harness** (`include/rudra/full_nist_bench.hpp`, `include/rudra/host_profile.hpp`, `include/native_bench.hpp`)
-- **Stage 5 — Certified CDCL + DIMACS `.cnf` / `.drat` / `.lrat` Proofs + Independent CI `drat-trim` + Strict `dudect` (`|t| < 4.5`)** (`include/equiv_prover.hpp`, `include/rudra_verify/`)
-- **Direct C-Subset Frontend (`--c-file`)** (`include/rudra/c_frontend.hpp`, `src/c_frontend.cpp`) — parses straight-line CT C99/C++20 bitwise functions (`examples/keccak_chi.c`, `examples/ascon_sbox_step.c`) straight into the full optimization and formal verification pipeline.
+A standalone, **zero-external-dependency C++20** constant-time SIMD superoptimizer for **x86-64 (AVX-512F / GFNI / VPTERNLOGQ / VPOPCNTDQ)** and **ARM64 (Apple Silicon & Linux AArch64 NEON / ARMv8.2-SHA3 / FEAT_DIT)**.
 
-## Build, Verify & Benchmark
-```bash
-make -j4 all release-bin sanitize
-./build/rudra_superopt_san
-./build/rudra_superopt --calibrate --json results/host_profile.json
-./build/rudra_superopt --audit --iters 150 --seed 0x5CE92026 --json results/audit_report.json
-./build/rudra_superopt --bench-full-nist --json results/full_nist_report.json
-./build/rudra_superopt --bench-ann --threads 4 --seed 0x5CE92026 --json results/ann_50k_report.json
-./build/rudra_superopt --bench --iters 400 --threads 4 --seed 0x5CE92026 --json results/full_report.json --export-bench-md results/BENCHMARKS.md
-./build/rudra_superopt_portable --ir examples/custom_keccak_chi3.ir
-./build/rudra_superopt_portable --ir examples/custom_xor3_mix.ir
-./build/rudra_superopt_portable --c-file examples/keccak_chi.c
-./build/rudra_superopt_portable --c-file examples/ascon_sbox_step.c
-sha256sum -c results/SHA256SUMS.txt
+It compiles straight-line C99/C++20 bitwise kernels (`--c-file`) or IR (`--ir`) through E-Graph saturation, live host-silicon self-calibration (`--calibrate`), exact RC2 Weighted Partial MaxSAT extraction, critical-path scheduling, independent **`drat-trim`-verified** formal equivalence proofs, **TCHES-2025 DOIT/DIT** disassembly auditing, and live un-cropped **`dudect`** timing verification.
+
+> **Scope Note:** Research and superoptimization toolchain — **not** a FIPS-validated cryptographic module. Always run independent formal, side-channel, and platform audits before production cryptographic deployment.
+
+## Architecture Pipeline
+
+```mermaid
+flowchart LR
+    A["C-Subset (--c-file) or IR (--ir)"] --> B["E-Graph Saturation"]
+    B --> C["Critical-Path Scheduler"]
+    P["Live Host Micro-Probes (--calibrate)"] --> D["Exact RC2 MaxSAT Extraction"]
+    C --> D
+    D --> E["ISA Lowering (AVX-512/GFNI or ARM64 NEON/SHA3/DIT)"]
+    E --> F["CDCL Miter + DIMACS .cnf/.drat (External drat-trim)"]
+    E --> G["DOIT/DIT Disasm + Spill Audit + Live dudect"]
+    F --> H["Verified C++20 Header (.hpp) + SHA256SUMS"]
+    G --> H
 ```
 
-## Custom External Kernel IR (`--ir <file.ir>`)
-Feed any straight-line bitwise/finite-field kernel using `kernel <name> <bit_width> <num_inputs>`, `v0 = in 0`, `v1 = xor a b`, `v2 = andnot b c`, and `out v2`:
-- `examples/custom_keccak_chi3.ir` — lowers `not`+`and` to `andnot`, auto-discovers `VPTERNLOGQ 0xD2`, and emits certified DRAT/LRAT proofs.
-- `examples/custom_xor3_mix.ir` — cancels redundant `xor a a` and `xor ... 0`, auto-discovers `VPTERNLOGQ 0x96`, and emits certified DRAT/LRAT proofs.
-- Rejects malformed syntax, cyclic references, undefined/duplicate registers, out-of-range inputs, invalid bit widths, and unsafe kernel names cleanly with non-zero exit codes.
+## 3-Silicon Apples-to-Apples Receipts (`v2.0.0`)
 
-## 9-Kernel Suite + 50K Program-Space ANN
-- **3 Superoptimized Scalar/Bitwise Kernels:** `hqc_gf28_mul_const`, `keccak_chi_row64`, `bit_permute_butterfly`
-- **6 Runtime-Dispatched AVX-512 / GFNI / VPTERNLOGQ / VPOPCNTDQ Vector Kernels:** `hqc_gf28_vec64_mul`, `keccak_chi_vec8`, `aes_sbox_gfni_vec64`, `hqc_gf28_rs_butterfly64`, `qldpc_syndrome_parity_vec64`, `ascon_sbox_vec8`
-- **1 Vector Search Benchmark:** `ann_50k_bench` (50,000 × 512-bit fingerprints, 3.2 MB flat `alignas(64)` table, exact `recall@10 = 1.0000`)
-
-## Licensing
-Dual-licensed under **GNU AGPL-3.0-only** ([`LICENSE`](LICENSE)) or a **Commercial License** ([`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md)). Author: **Roshan Singh (`rudra-core-infra`)**. See [`CITATION.cff`](CITATION.cff), [`CHANGELOG.md`](CHANGELOG.md), [`results/BENCHMARKS.md`](results/BENCHMARKS.md), and [`FORENSIC_AUDIT.md`](FORENSIC_AUDIT.md).
-
-## v2.0.0 Apples-to-Apples 3-Silicon Receipts
-
-All numbers below come from live runs of the exact same `Rudra-Superopt v2.0.0` binary across three distinct hardware architectures (bare-metal AMD Zen 4 + GitHub Actions `ubuntu-latest` & `macos-15` CI run `53165209748`), with **1,805/1,805** ASan+UBSan+LSan checks, **13/13** DIMACS `.cnf`/`.drat` proofs independently verified (`s VERIFIED`) by [`marijnheule/drat-trim`](https://github.com/marijnheule/drat-trim), **15/15** standalone `-Werror` emitted headers, and **0** `/tmp` leaks.
+All numbers below are live measurements from the exact same `Rudra-Superopt v2.0.0` binary across three distinct hardware architectures (bare-metal AMD Zen 4 + GitHub Actions `ubuntu-latest` & `macos-15` CI run `53165209748`), with **1,805/1,805** ASan+UBSan+LSan checks, **13/13** independent [`marijnheule/drat-trim`](https://github.com/marijnheule/drat-trim) `s VERIFIED` proofs, **15/15** standalone `-Werror` emitted headers, **26/26** `SHA256SUMS.txt` checks, and **0** `/tmp` leaks.
 
 ### 1. Live Host Self-Calibration (`--calibrate` -> `Rc2MaxSatEngine`)
 
@@ -65,9 +51,69 @@ All numbers below come from live runs of the exact same `Rudra-Superopt v2.0.0` 
 | **Keccak-f[1600]** (FIPS 202, 2-way NEON/SHA3) | Apple M1 (`macos-15` CI) | Apple Clang `-O3` | ARM64 NEON/SHA3 + `ScopedDitGuard` | 0.986× | 32 | PASS / PASS / `t=1.078` |
 | **ASCON-p12** (AVX2 fallback, no AVX-512) | AMD EPYC 7763 (Zen 3 CI) | `124.03 cyc/perm` | `125.56 cyc/perm` (`15.70 cpb`) | 0.988× | 10 | PASS / PASS / `t=1.595` |
 
-> **Measurement Transparency:** x86-64 `cpb` figures use hardware `RDTSCP` core cycles (rate = 8 B for Ascon-Hash256, 136 B for SHA3-256). On Apple Silicon, `cntvct_el0` is a 24 MHz fixed-frequency counter rather than core cycles, so relative wall-time speedup vs Apple Clang `-O3` is reported instead of `cpb`. Zero-Ego policy: when scalar `-O3` beats SIMD (e.g., single-row `keccak_chi_row64` at `0.857×`), Rudra honestly keeps `ref`.
+> **Measurement Transparency:** x86-64 `cpb` figures use hardware `RDTSCP` core cycles (rate = 8 B for Ascon-Hash256, 136 B for SHA3-256). On Apple Silicon, `cntvct_el0` is a 24 MHz fixed-frequency counter rather than core cycles, so relative wall-time speedup vs Apple Clang `-O3` is reported instead of `cpb`.
 
-### 3. Direct C-Subset Frontend (`--c-file`) & External `drat-trim`
+### 3. Core 9-Kernel Suite & 50K 512-bit Program-Space ANN (AMD Zen 4)
 
-- `examples/keccak_chi.c` & `examples/ascon_sbox_step.c` lower directly through E-Graph → Critical-Path Scheduler → Self-Calibrated RC2 MaxSAT → `VPTERNLOGQ` (`0xA6`) → DIMACS `.cnf`/`.drat` (**`13/13 s VERIFIED` via independent `marijnheule/drat-trim`**) → live `dudect` (`t=1.902` & `1.889` PASS).
-- Unsafe non-constant-time C (`if`, `while`, `for`, `switch`, `?:`, `/`, `%`, pointer dereference, array indexing, UB shifts) is strictly rejected at parse time (verified across 100× ASan+UBSan+LSan fuzzing with 0 crashes).
+| Kernel / Workload | ISA Lowering | Ref -> Synth (`-O3`) | Speedup | Insns (`ref -> synth`) | Proof Scope & `dudect` |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `aes_sbox_gfni_vec64` | `vgf2p8affineinvqb` | `940.94 -> 30.06 cyc` | **31.307×** | `206 -> 6` | `EXHAUSTIVE_PER_LANE`, `t=1.972` PASS |
+| `qldpc_syndrome_parity_vec64` | `vpopcntq` | `126.25 -> 31.41 cyc` | **4.019×** | `288 -> 10` | `DIFFERENTIAL`, `t=2.066` PASS |
+| `hqc_gf28_rs_butterfly64` | `vgf2p8affineqb + vpternlogq` | `76.61 -> 32.43 cyc` | **2.362×** | `190 -> 10` | `SUBDAG_ONLY_UNSAT_PROVEN` (`drat-trim` OK) |
+| `hqc_gf28_vec64_mul` | `vgf2p8affineqb` | `65.93 -> 30.16 cyc` | **2.186×** | `85 -> 6` | `EXHAUSTIVE_PER_LANE`, `t=3.324` PASS |
+| `hqc_gf28_mul_const` | `vgf2p8affineqb` | `18.14 -> 9.52 cyc` | **1.906×** | `35 -> 6` | `EXHAUSTIVE` (`0.023 ms`), `t=2.122` PASS |
+| `keccak_chi_vec8` | `vpternlogq 0xD2` | `32.75 -> 29.38 cyc` | **1.115×** | `96 -> 20` | `SUBDAG_ONLY_UNSAT_PROVEN`, `t=3.584` PASS |
+| `ascon_sbox_vec8` | `vpternlogq` | `36.62 -> 34.47 cyc` | **1.062×** | `84 -> 28` | `UNSAT_PROVEN` (`3,779` clauses), `t=2.451` PASS |
+| `keccak_chi_row64` | Scalar GPR (Zero-Ego) | `5.20 -> 6.08 cyc` | `0.857×` (kept `ref`) | `19 -> 25` | `UNSAT_PROVEN` (`gpr_xmm_avoided=1`), `t=1.408` PASS |
+| **50K 512-bit Hamming ANN** | AVX-512 `VPOPCNTDQ` (6T) | `6,705 -> 46,026 QPS` | **6.864×** | `alignas(64)` | `recall@10 = 1.0000`, `VmRSS = 8.01 MiB` |
+
+## Direct C-Subset Frontend (`--c-file`) & External `drat-trim`
+
+Feed straight-line constant-time C99/C++20 bitwise functions directly without writing custom IR:
+
+```c
+// examples/keccak_chi.c
+#include <stdint.h>
+uint64_t keccak_chi_row(uint64_t a, uint64_t b, uint64_t c) {
+    return a ^ ((~b) & c);
+}
+```
+
+```bash
+./build/rudra_superopt --c-file examples/keccak_chi.c
+./build/rudra_superopt --c-file examples/ascon_sbox_step.c
+```
+
+- Automatically lowers into E-Graph → Critical-Path Scheduler → Self-Calibrated RC2 MaxSAT → `VPTERNLOGQ` (`0xA6`) → DIMACS `.cnf` + `.drat` (**`13/13 s VERIFIED` via independent `marijnheule/drat-trim`**) → live `dudect` (`t=1.902` & `1.889` PASS).
+- Strictly rejects non-constant-time constructs (`if`, `else`, `for`, `while`, `switch`, `?:`, `/`, `%`, pointers, array indexing, UB shifts) at parse time.
+
+## Quick Start (Build, Verify & Benchmark)
+
+```bash
+# 1. Build native, portable x86-64-v2, and ASan+UBSan+LSan sanitizer targets (0 warnings)
+make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" all release-bin sanitize
+./build/rudra_superopt_san
+
+# 2. Calibrate live host silicon & verify 1T == 2T == 8T determinism
+./build/rudra_superopt --calibrate
+./build/rudra_superopt --audit
+
+# 3. Run full NIST primitives (ASCON-p12 + Keccak-f[1600] KATs) & 9-kernel + 50K ANN suite
+./build/rudra_superopt --bench-full-nist
+./build/rudra_superopt --bench --profile results/host_profile.json
+./build/rudra_superopt --bench-ann --threads 6
+
+# 4. Verify SHA-256 manifest & independent drat-trim proofs
+sha256sum -c results/SHA256SUMS.txt
+```
+
+## Security, Audits & Repository Layout
+
+- `src/` & `include/` — Zero-dependency C++20 engine (`egraph`, `scheduler`, `maxsat_extractor`, `host_profile`, `c_frontend`, `ct_gate`, `full_nist_bench`, `equiv_prover`, `include/rudra_verify/`).
+- `examples/` — Custom IR (`custom_keccak_chi3.ir`, `custom_xor3_mix.ir`) and C-frontend (`keccak_chi.c`, `ascon_sbox_step.c`) inputs.
+- `results/` — Emitted standalone `-Werror` `.hpp` headers, strict RFC 8259 JSON reports, DIMACS `.cnf`/`.drat`/`.lrat` certificates, and `SHA256SUMS.txt`.
+- `FORENSIC_AUDIT.md` & `CHANGELOG.md` — Full 23/23 DNA Forensic Audit ledger (`F-01`..`F-23`) and release history.
+
+## Licensing
+
+Dual-licensed under **[AGPL-3.0-only](LICENSE)** for open-source use and a **[Commercial License](COMMERCIAL_LICENSE.md)** for proprietary integration. See [`CITATION.cff`](CITATION.cff) for academic citation metadata.
