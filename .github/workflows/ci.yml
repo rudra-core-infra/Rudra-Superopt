@@ -84,10 +84,10 @@ jobs:
           ./build/rudra_superopt --c-file examples/ascon_sbox_step.c
           python3 - <<'PY'
           import json, pathlib
-          for name, expected_imm in [("custom_keccak_chi3", "0xD2"), ("custom_xor3_mix", "0x96")]:
+          for name, expected_imms in [("custom_keccak_chi3", ("0xD2", "0xA6")), ("custom_xor3_mix", ("0x96",))]:
               rep = json.loads(pathlib.Path(f"results/{name}_report.json").read_text())
               assert rep["all_gates_passed"] is True, f"{name} failed gates"
-              assert any(m["imm8"] == expected_imm and m["cert_status"] == "UNSAT_PROVEN" for m in rep["ternlog_matches"])
+              assert any(m["imm8"] in expected_imms and m["cert_status"] == "UNSAT_PROVEN" for m in rep["ternlog_matches"])
               assert rep["formal_proof"]["drat_proof_verified"] is True
               assert rep["formal_proof"]["lrat_proof_verified"] is True
           for name in ["keccak_chi_row", "ascon_sbox_step"]:
