@@ -895,7 +895,7 @@ std::string Program::emit_cpp_header(std::string_view fn_name, bool prefer_gfni)
 
     oss << "\ninline std::array<uint64_t, " << outputs.size() << "> " << fn_name
         << "(const std::array<uint64_t, " << num_inputs << ">& in) noexcept {\n";
-    oss << "    ScopedDitGuard dit_guard;\n";
+    oss << "    ScopedDitGuard dit_guard; (void)dit_guard;\n";
     oss << "    (void)dit_guard;\n";
     for (std::size_t i = 0; i < nodes.size(); ++i) {
         if (!needed[i]) continue;

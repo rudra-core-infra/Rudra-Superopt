@@ -1261,7 +1261,7 @@ inline void ascon_p12_vec8_avx512(uint64_t st[5][8]) noexcept {
 #endif
 
 inline void ascon_p12_vec8(uint64_t st[5][8]) noexcept {
-    ScopedDitGuard dit;
+    ScopedDitGuard dit; (void)dit;
 #if defined(__x86_64__) || defined(_M_X64)
     if (__builtin_cpu_supports("avx512f")) {
         ascon_p12_vec8_avx512(st);
@@ -1401,7 +1401,7 @@ inline void keccak_f1600_vec8_avx512(uint64_t st[25][8]) noexcept {
 #endif
 
 inline void keccak_f1600_vec8(uint64_t st[25][8]) noexcept {
-    ScopedDitGuard dit;
+    ScopedDitGuard dit; (void)dit;
 #if defined(__x86_64__) || defined(_M_X64)
     if (__builtin_cpu_supports("avx512f")) {
         keccak_f1600_vec8_avx512(st);

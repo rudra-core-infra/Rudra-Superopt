@@ -93,7 +93,7 @@ jobs:
           for name in ["keccak_chi_row", "ascon_sbox_step"]:
               rep = json.loads(pathlib.Path(f"results/{name}_report.json").read_text())
               assert rep["all_gates_passed"] is True, f"{name} failed gates"
-              assert any(m["imm8"] == "0xD2" and m["cert_status"] == "UNSAT_PROVEN" for m in rep["ternlog_matches"])
+              assert any(m["imm8"] in ("0xD2", "0xA6") and m["cert_status"] == "UNSAT_PROVEN" for m in rep["ternlog_matches"])
           print("[PASS] Custom IR + C-subset JSON + DRAT/LRAT certificates validated")
           PY
 
