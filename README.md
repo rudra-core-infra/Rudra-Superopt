@@ -1,16 +1,17 @@
-# Rudra-Superopt v1.3.0 (`Self-Calibrating Cross-ISA + DOIT/DIT`)
+# Rudra-Superopt v2.0.0 (`Hostile-PhD-Proof Full-Primitive + C-Frontend + External drat-trim`)
 
 > **Research / Superoptimizer Engine — NOT FIPS-validated cryptographic software.** Do not deploy synthesized or reference kernels as certified cryptographic modules without independent formal, side-channel, and platform audits.
 
 A standalone, zero-external-dependency **C++20** constant-time x86-64 (AMD Zen 4) & ARM64 (Apple Silicon / Linux AArch64) kernel superoptimizer fusing:
-- **Stage 1 — Algebraic E-Graph Saturation** (`include/egraph.hpp`, `src/egraph.cpp`)
+- **Stage 1 — Algebraic E-Graph Saturation & Critical-Path Scheduling** (`include/egraph.hpp`, `src/egraph.cpp`, `include/rudra/scheduler.hpp`, `src/scheduler.cpp`)
 - **Stage 2 — BitStrata-Style 512-bit Binary Hamming ANN + Exact RC2 Weighted Partial MaxSAT Extraction** (`include/program_vec_index.hpp`, `src/program_vec_index.cpp`, `include/maxsat_extractor.hpp`, `src/maxsat_extractor.cpp`)
   - Contiguous `alignas(64)` 64-byte-per-state fingerprint table (1 exact cache line per program state)
   - Runtime-guarded 4-way unrolled AVX-512 `VPOPCNTDQ` + `_mm_prefetch`, AVX2 nibble-LUT, ARM64 NEON `vcntq_u8` (`arm64-neon-vcnt`), and portable `std::popcount` fallback
   - Zero-allocation top-K queries via `alignas(128)` per-thread scratch heaps and deterministic `(hamming_dist, program_id)` tie-breaking
-- **Stage 3 — Constant-Time & DOIT/DIT Hardware-Contract Gate** (`include/ct_gate.hpp`, `src/ct_gate.cpp`, `src/native_bench.cpp`) — rejects secret branches, secret-indexed LUTs, integer division, and `vpcompressw`/`vpcompressd`/`vpexpandw`/`vpexpandd` traps; audits disassembly via `objdump` / `llvm-objdump` / `otool -tV` (emitted kernel instruction subset only) and emits ARM64 `ScopedDitGuard`
-- **Stage 4 — Live Host Self-Calibration (`--calibrate` / `--profile`) + Native `-O3` Head-to-Head Harness + Zero-Ego Winner Rule** (`include/rudra/host_profile.hpp`, `src/host_profile.cpp`, `include/native_bench.hpp`, `src/native_bench.cpp`)
-- **Stage 5 — Certified CDCL + DRAT + LRAT Equivalence Prover + SHA-256 Artifact Sealing + Strict 9/9 `dudect` (`|t| < 4.5`)** (`include/equiv_prover.hpp`, `include/rudra_verify/`)
+- **Stage 3 — Constant-Time & DOIT/DIT Hardware-Contract Gate + Spill Audit** (`include/ct_gate.hpp`, `src/ct_gate.cpp`, `src/native_bench.cpp`) — rejects secret branches, secret-indexed LUTs, integer division, and `vpcompressw`/`vpcompressd`/`vpexpandw`/`vpexpandd` traps; audits disassembly via `objdump` / `llvm-objdump` / `otool -tV` with `stack_spills_est` and emits ARM64 `ScopedDitGuard`
+- **Stage 4 — Full Production NIST Primitives (`--bench-full-nist`) + Live Host Self-Calibration (`--calibrate` / `--profile`) + Native `-O3` Harness** (`include/rudra/full_nist_bench.hpp`, `include/rudra/host_profile.hpp`, `include/native_bench.hpp`)
+- **Stage 5 — Certified CDCL + DIMACS `.cnf` / `.drat` / `.lrat` Proofs + Independent CI `drat-trim` + Strict `dudect` (`|t| < 4.5`)** (`include/equiv_prover.hpp`, `include/rudra_verify/`)
+- **Direct C-Subset Frontend (`--c-file`)** (`include/rudra/c_frontend.hpp`, `src/c_frontend.cpp`) — parses straight-line CT C99/C++20 bitwise functions (`examples/keccak_chi.c`, `examples/ascon_sbox_step.c`) straight into the full optimization and formal verification pipeline.
 
 ## Build, Verify & Benchmark
 ```bash
@@ -18,10 +19,13 @@ make -j4 all release-bin sanitize
 ./build/rudra_superopt_san
 ./build/rudra_superopt --calibrate --json results/host_profile.json
 ./build/rudra_superopt --audit --iters 150 --seed 0x5CE92026 --json results/audit_report.json
+./build/rudra_superopt --bench-full-nist --json results/full_nist_report.json
 ./build/rudra_superopt --bench-ann --threads 4 --seed 0x5CE92026 --json results/ann_50k_report.json
 ./build/rudra_superopt --bench --iters 400 --threads 4 --seed 0x5CE92026 --json results/full_report.json --export-bench-md results/BENCHMARKS.md
 ./build/rudra_superopt_portable --ir examples/custom_keccak_chi3.ir
 ./build/rudra_superopt_portable --ir examples/custom_xor3_mix.ir
+./build/rudra_superopt_portable --c-file examples/keccak_chi.c
+./build/rudra_superopt_portable --c-file examples/ascon_sbox_step.c
 sha256sum -c results/SHA256SUMS.txt
 ```
 

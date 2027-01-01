@@ -41,7 +41,10 @@ CORE_SRCS := \
 	src/rudra_verify_lib.cpp \
 	src/kernels.cpp \
 	src/ternlog_synth.cpp \
-	src/native_bench.cpp
+	src/native_bench.cpp \
+	src/scheduler.cpp \
+	src/c_frontend.cpp \
+	src/full_nist_bench.cpp
 
 MAIN_SRC := src/main.cpp
 SAN_SRC := tests/san_harness.cpp

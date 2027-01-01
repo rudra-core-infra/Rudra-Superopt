@@ -1,6 +1,7 @@
 {
-  "engine": "Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)",
+  "engine": "Rudra-Superopt v2.0.0 (Hostile-PhD-Proof Full-Primitive + C-Frontend + drat-trim)",
   "mode": "custom_ir",
+  "input_path": "examples/custom_keccak_chi3.ir",
   "ir_path": "examples/custom_keccak_chi3.ir",
   "kernel": "custom_keccak_chi3",
   "bit_width": 64,
@@ -21,6 +22,14 @@
     "baseline_critical_path": 3,
     "best_critical_path": 2
   },
+  "schedule": {
+    "peak_live_before": 4,
+    "peak_live_after": 4,
+    "critical_path_before": 2,
+    "critical_path_after": 2,
+    "nodes_reordered": 3,
+    "topologically_valid": true
+  },
   "maxsat": {
     "maxsat_optimal": true,
     "cost_verified": true,
@@ -31,7 +40,7 @@
   "ternlog_matches": [
     {
       "output_index": 0,
-      "imm8": "0xD2",
+      "imm8": "0xA6",
       "ops_collapsed": 2,
       "truth_table_verified": true,
       "sat_verified": true,
@@ -40,9 +49,9 @@
       "drat_steps": 9,
       "lrat_steps": 9,
       "cert_status": "UNSAT_PROVEN",
-      "drat_path": "results/proofs/custom_keccak_chi3_ternlog_0xD2.drat",
-      "lrat_path": "results/proofs/custom_keccak_chi3_ternlog_0xD2.lrat",
-      "expression_desc": "vpternlogq(vA, vB, vC, 0xD2)"
+      "drat_path": "results/proofs/custom_keccak_chi3_ternlog_0xA6.drat",
+      "lrat_path": "results/proofs/custom_keccak_chi3_ternlog_0xA6.lrat",
+      "expression_desc": "vpternlogq(vA, vB, vC, 0xA6)"
     }
   ],
   "ct_gate": {
@@ -64,17 +73,17 @@
   },
   "dudect": {
     "samples_per_class": 2048,
-    "mean_class_a_cycles": 159.851,
-    "mean_class_b_cycles": 158.844,
-    "t_statistic": 0.2632,
-    "final_abs_t": 0.2632,
-    "max_abs_t": 5.5506,
+    "mean_class_a_cycles": 45.361,
+    "mean_class_b_cycles": 47.159,
+    "t_statistic": -0.2832,
+    "final_abs_t": 0.2832,
+    "max_abs_t": 1.5883,
     "threshold": 4.5,
     "outlier_cropping_applied": false,
-    "pass_no_leak": false,
-    "verdict": "INCONCLUSIVE_JITTER_OR_LEAK"
+    "pass_no_leak": true,
+    "verdict": "PASS_NO_STATISTICAL_LEAK"
   },
   "best_header_path": "results/best_custom_keccak_chi3.hpp",
-  "header_sha256": "dab1f7d2859e9759204b42acbde6558acb9758ee489894aab0bd18428bb04ba2",
+  "header_sha256": "72ee759e3ad3b66e7fab7b37f99b906b9984c0c44b9e2d10a69cb13630caaf7c",
   "all_gates_passed": true
 }

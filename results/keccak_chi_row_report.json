@@ -1,0 +1,89 @@
+{
+  "engine": "Rudra-Superopt v2.0.0 (Hostile-PhD-Proof Full-Primitive + C-Frontend + drat-trim)",
+  "mode": "c_frontend",
+  "input_path": "examples/keccak_chi.c",
+  "ir_path": "examples/keccak_chi.c",
+  "kernel": "keccak_chi_row",
+  "bit_width": 64,
+  "num_inputs": 3,
+  "num_outputs": 1,
+  "egraph": {
+    "iterations": 1,
+    "eclasses": 5,
+    "enodes": 5,
+    "rewrites_applied": 0,
+    "saturated": true,
+    "cost_before": 10,
+    "cost_after": 10
+  },
+  "ir_stats": {
+    "baseline_live_ops": 2,
+    "best_live_ops": 2,
+    "baseline_critical_path": 2,
+    "best_critical_path": 2
+  },
+  "schedule": {
+    "peak_live_before": 4,
+    "peak_live_after": 4,
+    "critical_path_before": 2,
+    "critical_path_after": 2,
+    "nodes_reordered": 3,
+    "topologically_valid": true
+  },
+  "maxsat": {
+    "maxsat_optimal": true,
+    "cost_verified": true,
+    "greedy_cost": 4,
+    "maxsat_exact_cost": 4,
+    "cores_found": 2
+  },
+  "ternlog_matches": [
+    {
+      "output_index": 0,
+      "imm8": "0xA6",
+      "ops_collapsed": 2,
+      "truth_table_verified": true,
+      "sat_verified": true,
+      "drat_proof_verified": true,
+      "lrat_proof_verified": true,
+      "drat_steps": 9,
+      "lrat_steps": 9,
+      "cert_status": "UNSAT_PROVEN",
+      "drat_path": "results/proofs/keccak_chi_row_ternlog_0xA6.drat",
+      "lrat_path": "results/proofs/keccak_chi_row_ternlog_0xA6.lrat",
+      "expression_desc": "vpternlogq(vA, vB, vC, 0xA6)"
+    }
+  ],
+  "ct_gate": {
+    "ir_passed": true,
+    "emitted_code_passed": true
+  },
+  "formal_proof": {
+    "verdict": "PROVEN_EQUIV_SAT_UNSAT",
+    "cert_status": "UNSAT_PROVEN",
+    "method": "cdcl-drat-lrat-tseitin-miter",
+    "drat_proof_verified": true,
+    "lrat_proof_verified": true,
+    "drat_steps": 1,
+    "lrat_steps": 1,
+    "drat_path": "results/proofs/keccak_chi_row.drat",
+    "lrat_path": "results/proofs/keccak_chi_row.lrat",
+    "cnf_sha256": "7cccedd4b3a083ce268e2c257e6e2d8187c811449d3f722171251722cc940404",
+    "note": "Certified CDCL miter returned UNSAT with verified DRAT+LRAT proofs."
+  },
+  "dudect": {
+    "samples_per_class": 2048,
+    "mean_class_a_cycles": 42.079,
+    "mean_class_b_cycles": 41.806,
+    "t_statistic": 0.6652,
+    "final_abs_t": 0.6652,
+    "max_abs_t": 1.9025,
+    "threshold": 4.5,
+    "outlier_cropping_applied": false,
+    "pass_no_leak": true,
+    "verdict": "PASS_NO_STATISTICAL_LEAK"
+  },
+  "best_header_path": "results/best_keccak_chi_row.hpp",
+  "header_sha256": "813217651084e7fcce8684001d7b5760562bdd687566330a4452d7cde5fc4642",
+  "all_gates_passed": true
+}

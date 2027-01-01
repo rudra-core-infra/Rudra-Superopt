@@ -36,6 +36,7 @@ struct TernlogMatch {
     uint64_t drat_steps = 0;
     uint64_t lrat_steps = 0;
     std::string cert_status = "UNVERIFIED";
+    std::string cnf_path;
     std::string drat_path;
     std::string lrat_path;
     std::string cnf_sha256;
@@ -61,7 +62,8 @@ bool synthesize_ternlog_from_subdag(
     TernlogMatch& out,
     uint32_t min_ops_to_collapse = 2,
     const std::string& export_drat_path = "",
-    const std::string& export_lrat_path = "");
+    const std::string& export_lrat_path = "",
+    const std::string& export_cnf_path = "");
 
 // Scan every output of Program `p` and discover all provably equivalent VPTERNLOGQ collapses.
 std::vector<TernlogMatch> discover_all_ternlogs(
@@ -75,19 +77,22 @@ ProofResult verify_ternlog_sat_miter(
     const std::array<uint32_t, 3>& arg_nodes,
     uint8_t imm8,
     const std::string& export_drat_path = "",
-    const std::string& export_lrat_path = "");
+    const std::string& export_lrat_path = "",
+    const std::string& export_cnf_path = "");
 
 // Helper that constructs the textbook 3-input XOR IR DAG (a ^ b ^ c) and discovers its imm8.
 bool synthesize_xor3_ternlog_auto(
     TernlogMatch& out,
     const std::string& export_drat_path = "",
-    const std::string& export_lrat_path = "");
+    const std::string& export_lrat_path = "",
+    const std::string& export_cnf_path = "");
 
 // Helper that constructs the single-row Keccak chi IR DAG (a ^ ((~b) & c)) and discovers its imm8.
 bool synthesize_keccak_chi_ternlog_auto(
     TernlogMatch& out,
     const std::string& export_drat_path = "",
-    const std::string& export_lrat_path = "");
+    const std::string& export_lrat_path = "",
+    const std::string& export_cnf_path = "");
 
 // Format imm8 as "0xNN" uppercase hex string.
 std::string format_imm8_hex(uint8_t imm8);

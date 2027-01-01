@@ -71,11 +71,11 @@ inline uint64_t rotr64_ct(uint64_t x, unsigned r) noexcept {
 inline std::array<uint64_t, 1> rudra_custom_xor3_mix(const std::array<uint64_t, 3>& in) noexcept {
     ScopedDitGuard dit_guard;
     (void)dit_guard;
-    const uint64_t v0 = in[2];
-    const uint64_t v1 = in[0];
-    const uint64_t v2 = in[1];
-    const uint64_t v3 = v1 ^ v2;
-    const uint64_t v4 = v0 ^ v3;
+    const uint64_t v0 = in[0];
+    const uint64_t v1 = in[1];
+    const uint64_t v2 = in[2];
+    const uint64_t v3 = v0 ^ v1;
+    const uint64_t v4 = v2 ^ v3;
     return {v4};
 }
 

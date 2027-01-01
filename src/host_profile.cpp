@@ -101,8 +101,26 @@ double probe_scalar_alu(uint32_t trials, bool use_hw_timer) {
 }
 
 #if RUDRA_PROFILE_X86_SIMD
+static double run_odd_trials_median_fn(uint32_t trials, bool use_hw_timer, void (*fn)(void*) noexcept, void* ctx) {
+    uint32_t eff_trials = std::max<uint32_t>(5U, trials);
+    if ((eff_trials & 1U) == 0U) ++eff_trials;
+    for (uint32_t w = 0U; w < 3U; ++w) {
+        fn(ctx);
+    }
+    std::vector<double> samples;
+    samples.reserve(eff_trials);
+    for (uint32_t t = 0U; t < eff_trials; ++t) {
+        const uint64_t t0 = read_tsc_serialized(use_hw_timer);
+        fn(ctx);
+        const uint64_t t1 = read_tsc_serialized(use_hw_timer);
+        const uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
+        samples.push_back(static_cast<double>(dt));
+    }
+    return median_value(samples);
+}
+
 __attribute__((target("avx512f"), noinline))
-void probe_simd_bitwise_avx512_body() noexcept {
+static void probe_simd_bitwise_avx512_body(void*) noexcept {
     __m512i a = _mm512_set1_epi64(0x123456789ABCDEF0LL);
     __m512i b = _mm512_set1_epi64(static_cast<long long>(0xFEDCBA9876543210ULL));
     __m512i c = _mm512_set1_epi64(0x55AA55AA55AA55AALL);
@@ -117,14 +135,14 @@ void probe_simd_bitwise_avx512_body() noexcept {
     do_not_optimize_u64(sink[0]);
 }
 
-__attribute__((noinline))
+__attribute__((target("avx512f"), noinline))
 double probe_simd_bitwise_avx512(uint32_t trials, bool use_hw_timer) {
-    const double total = run_odd_trials_median(trials, use_hw_timer, probe_simd_bitwise_avx512_body);
+    const double total = run_odd_trials_median_fn(trials, use_hw_timer, probe_simd_bitwise_avx512_body, nullptr);
     return std::max(1.0, total / static_cast<double>(kProbeInnerIters));
 }
 
 __attribute__((target("avx2"), noinline))
-void probe_simd_bitwise_avx2_body() noexcept {
+static void probe_simd_bitwise_avx2_body(void*) noexcept {
     __m256i a = _mm256_set1_epi64x(0x123456789ABCDEF0LL);
     __m256i b = _mm256_set1_epi64x(static_cast<long long>(0xFEDCBA9876543210ULL));
     __m256i c = _mm256_set1_epi64x(0x55AA55AA55AA55AALL);
@@ -139,14 +157,14 @@ void probe_simd_bitwise_avx2_body() noexcept {
     do_not_optimize_u64(sink[0]);
 }
 
-__attribute__((noinline))
+__attribute__((target("avx2"), noinline))
 double probe_simd_bitwise_avx2(uint32_t trials, bool use_hw_timer) {
-    const double total = run_odd_trials_median(trials, use_hw_timer, probe_simd_bitwise_avx2_body);
+    const double total = run_odd_trials_median_fn(trials, use_hw_timer, probe_simd_bitwise_avx2_body, nullptr);
     return std::max(1.0, total / static_cast<double>(kProbeInnerIters));
 }
 
 __attribute__((target("sse2"), noinline))
-void probe_gpr_xmm_cross_sse2_body() noexcept {
+static void probe_gpr_xmm_cross_sse2_body(void*) noexcept {
     uint64_t x = 0x5A5A5A5A5A5A5A5AULL;
     const __m128i mask = _mm_set1_epi64x(static_cast<long long>(0xA5A5A5A5A5A5A5A5ULL));
     for (uint32_t i = 0U; i < kProbeInnerIters; ++i) {
@@ -158,15 +176,15 @@ void probe_gpr_xmm_cross_sse2_body() noexcept {
     do_not_optimize_u64(x);
 }
 
-__attribute__((noinline))
+__attribute__((target("sse2"), noinline))
 double probe_gpr_xmm_cross_sse2(uint32_t trials, bool use_hw_timer) {
-    const double total = run_odd_trials_median(trials, use_hw_timer, probe_gpr_xmm_cross_sse2_body);
+    const double total = run_odd_trials_median_fn(trials, use_hw_timer, probe_gpr_xmm_cross_sse2_body, nullptr);
     return std::max(1.0, total / static_cast<double>(kProbeInnerIters));
 }
 
 __attribute__((target("gfni,sse2"), noinline))
-void probe_gfni_sse2_body() noexcept {
-    static const uint64_t mat_hw = pack_gfni_matrix_hw(build_gf28_mul_matrix(0x53U));
+static void probe_gfni_sse2_body(void* ctx) noexcept {
+    const uint64_t mat_hw = *static_cast<const uint64_t*>(ctx);
     __m128i x = _mm_set1_epi64x(0x0102030405060708LL);
     const __m128i m = _mm_set1_epi64x(static_cast<long long>(mat_hw));
     for (uint32_t i = 0U; i < kProbeInnerIters; ++i) {
@@ -176,14 +194,15 @@ void probe_gfni_sse2_body() noexcept {
     do_not_optimize_u64(static_cast<uint64_t>(_mm_cvtsi128_si64(x)));
 }
 
-__attribute__((noinline))
+__attribute__((target("gfni,sse2"), noinline))
 double probe_gfni_sse2(uint32_t trials, bool use_hw_timer) {
-    const double total = run_odd_trials_median(trials, use_hw_timer, probe_gfni_sse2_body);
+    uint64_t mat_hw = pack_gfni_matrix_hw(build_gf28_mul_matrix(0x53U));
+    const double total = run_odd_trials_median_fn(trials, use_hw_timer, probe_gfni_sse2_body, &mat_hw);
     return std::max(1.0, total / static_cast<double>(kProbeInnerIters));
 }
 
 __attribute__((target("avx512f,avx512vpopcntdq"), noinline))
-void probe_popcnt_avx512_body() noexcept {
+static void probe_popcnt_avx512_body(void*) noexcept {
     __m512i x = _mm512_set1_epi64(static_cast<long long>(0xDEADBEEFCAFEBABEULL));
     const __m512i k = _mm512_set1_epi64(0x13579BDF2468ACE0LL);
     for (uint32_t i = 0U; i < kProbeInnerIters; ++i) {
@@ -195,41 +214,44 @@ void probe_popcnt_avx512_body() noexcept {
     do_not_optimize_u64(sink[0]);
 }
 
-__attribute__((noinline))
+__attribute__((target("avx512f,avx512vpopcntdq"), noinline))
 double probe_popcnt_avx512(uint32_t trials, bool use_hw_timer) {
-    const double total = run_odd_trials_median(trials, use_hw_timer, probe_popcnt_avx512_body);
+    const double total = run_odd_trials_median_fn(trials, use_hw_timer, probe_popcnt_avx512_body, nullptr);
     return std::max(1.0, total / static_cast<double>(kProbeInnerIters));
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vbmi2"), noinline))
-void probe_vpcompressw_base_body() noexcept {
+struct VpcompressProbeCtx {
     alignas(64) uint16_t buf[32]{};
+    static constexpr uint32_t kStoreIters = 512U;
+};
+
+__attribute__((target("avx512f,avx512bw,avx512vbmi2"), noinline))
+static void probe_vpcompressw_base_body(void* ctx) noexcept {
+    auto* c = static_cast<VpcompressProbeCtx*>(ctx);
     const __m512i src = _mm512_set1_epi16(0x1234);
-    constexpr uint32_t kStoreIters = 512U;
-    for (uint32_t i = 0U; i < kStoreIters; ++i) {
-        _mm512_store_si512(reinterpret_cast<void*>(buf), src);
-        asm volatile("" : : "m"(buf) : "memory");
+    for (uint32_t i = 0U; i < VpcompressProbeCtx::kStoreIters; ++i) {
+        _mm512_store_si512(reinterpret_cast<void*>(c->buf), src);
+        asm volatile("" : : "m"(c->buf) : "memory");
     }
-    do_not_optimize_u64(static_cast<uint64_t>(buf[0]));
 }
 
 __attribute__((target("avx512f,avx512bw,avx512vbmi2"), noinline))
-void probe_vpcompressw_comp_body() noexcept {
-    alignas(64) uint16_t buf[32]{};
+static void probe_vpcompressw_comp_body(void* ctx) noexcept {
+    auto* c = static_cast<VpcompressProbeCtx*>(ctx);
     const __m512i src = _mm512_set1_epi16(0x1234);
     const __mmask32 mask = 0x55555555U;
-    constexpr uint32_t kStoreIters = 512U;
-    for (uint32_t i = 0U; i < kStoreIters; ++i) {
-        _mm512_mask_compressstoreu_epi16(reinterpret_cast<void*>(buf), mask, src);
-        asm volatile("" : : "m"(buf) : "memory");
+    for (uint32_t i = 0U; i < VpcompressProbeCtx::kStoreIters; ++i) {
+        _mm512_mask_compressstoreu_epi16(reinterpret_cast<void*>(c->buf), mask, src);
+        asm volatile("" : : "m"(c->buf) : "memory");
     }
-    do_not_optimize_u64(static_cast<uint64_t>(buf[0]));
 }
 
-__attribute__((noinline))
+__attribute__((target("avx512f,avx512bw,avx512vbmi2"), noinline))
 double probe_vpcompressw_stall_ratio(uint32_t trials, bool use_hw_timer) {
-    const double base_ticks = run_odd_trials_median(trials, use_hw_timer, probe_vpcompressw_base_body);
-    const double comp_ticks = run_odd_trials_median(trials, use_hw_timer, probe_vpcompressw_comp_body);
+    VpcompressProbeCtx ctx;
+    const double base_ticks = run_odd_trials_median_fn(trials, use_hw_timer, probe_vpcompressw_base_body, &ctx);
+    const double comp_ticks = run_odd_trials_median_fn(trials, use_hw_timer, probe_vpcompressw_comp_body, &ctx);
+    do_not_optimize_u64(static_cast<uint64_t>(ctx.buf[0]));
     if (base_ticks <= 0.0) return 0.0;
     return comp_ticks / base_ticks;
 }
@@ -858,7 +880,7 @@ bool load_host_profile_json(const std::string& path, HostProfile& out, std::stri
 
 std::string format_host_profile_summary(const HostProfile& p) {
     std::ostringstream oss;
-    oss << "=== Rudra-Superopt v1.3.0 Host Calibration Profile ===\n";
+    oss << "=== Rudra-Superopt v2.0.0 Host Calibration Profile ===\n";
     oss << "  Source                  : " << p.profile_source << (p.calibrated ? " (live-probed)" : " (canonical)") << "\n";
     oss << "  Arch / OS               : " << p.arch << " / " << p.os << "\n";
     oss << "  CPU Vendor / Model      : " << p.cpu_vendor << " / " << p.cpu_brand << "\n";

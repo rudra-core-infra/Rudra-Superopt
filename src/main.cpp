@@ -7,7 +7,10 @@
 #include "kernels.hpp"
 #include "maxsat_extractor.hpp"
 #include "native_bench.hpp"
+#include "rudra/c_frontend.hpp"
+#include "rudra/full_nist_bench.hpp"
 #include "rudra/host_profile.hpp"
+#include "rudra/scheduler.hpp"
 #include "search_oracle.hpp"
 #include "ternlog_synth.hpp"
 
@@ -31,11 +34,13 @@ using namespace rudra;
 struct CliOptions {
     bool bench_suite = false;
     bool bench_ann = false;
+    bool bench_full_nist = false;
     bool run_audit = false;
     bool show_cpu = false;
     bool calibrate = false;
     std::string kernel_name;
     std::string ir_path;
+    std::string c_file_path;
     std::string profile_path;
     uint32_t iters = 300U;
     uint32_t threads = 1U;
@@ -125,6 +130,8 @@ void write_native_bench_json(JsonWriter& jw, const NativeBenchReport& nb) {
     else jw.kv_null("ref_insn_count");
     if (nb.synth_insn_count >= 0) jw.kv_int("synth_insn_count", nb.synth_insn_count);
     else jw.kv_null("synth_insn_count");
+    if (nb.stack_spills_est >= 0) jw.kv_int("stack_spills_est", nb.stack_spills_est);
+    else jw.kv_null("stack_spills_est");
     jw.key("dudect");
     write_dudect_json(jw, nb.dudect);
     if (!nb.emitted_header_path.empty()) jw.kv_string("emitted_header_path", nb.emitted_header_path);
@@ -351,6 +358,8 @@ void write_kernel_json_object(JsonWriter& jw, const KernelRunBundle& b, const Cp
     jw.kv_bool("lrat_proof_verified", b.proof.lrat_proof_verified);
     jw.kv_uint("drat_steps", b.proof.drat_steps);
     jw.kv_uint("lrat_steps", b.proof.lrat_steps);
+    if (!b.proof.cnf_path.empty()) jw.kv_string("cnf_path", b.proof.cnf_path);
+    else jw.kv_null("cnf_path");
     if (!b.proof.drat_path.empty()) jw.kv_string("drat_path", b.proof.drat_path);
     else jw.kv_null("drat_path");
     if (!b.proof.lrat_path.empty()) jw.kv_string("lrat_path", b.proof.lrat_path);
@@ -381,10 +390,11 @@ void write_benchmarks_markdown(
     const ProofResult& ascon_proof,
     const std::vector<KernelRunBundle>& bundles,
     const std::vector<NativeBenchReport>& vec_reports,
-    const AnnBenchReport& ann) {
+    const AnnBenchReport& ann,
+    const FullNistBenchReport& nist) {
     ensure_results_dir(path);
     std::ostringstream md;
-    md << "# BENCHMARKS.md — Rudra-Superopt v1.3.0 (`Self-Calibrating Cross-ISA + DOIT/DIT`)\n\n";
+    md << "# BENCHMARKS.md — Rudra-Superopt v2.0.0 (`Hostile-PhD-Proof Full-Primitive + C-Frontend + drat-trim`)\n\n";
     md << "> Research / Superoptimizer Engine — NOT FIPS-validated cryptographic software.\n\n";
     md << "## Environment\n";
     md << "- **Arch / OS:** `" << caps.arch << "` / `" << caps.os << "`\n";
@@ -507,13 +517,34 @@ void write_benchmarks_markdown(
        << " | **" << std::setprecision(3) << ann.omp_speedup_vs_scalar << "x**"
        << " | " << mem_str << " |\n";
 
+    md << "\n## Full Production NIST Primitives (Official KATs + Cycles/Byte)\n\n";
+    md << "| Primitive | Standard | Backend | Ref Cyc/Perm | Synth Cyc/Perm | Speedup | Synth `cpb` | DOIT/DIT | Spills | dudect | KAT |\n";
+    md << "| --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |\n";
+    auto write_nist_md_row = [&](const FullNistPrimitiveReport& r, bool kat_ok) {
+        md << std::fixed << std::setprecision(2)
+           << "| `" << r.kernel_name << "` | " << r.standard_ref
+           << " | `" << r.backend_used << "`"
+           << " | " << r.ref_cyc_per_perm
+           << " | " << r.synth_cyc_per_perm
+           << " | **" << std::setprecision(3) << r.speedup << "x**"
+           << " | **" << std::setprecision(2) << r.synth_cpb << "**"
+           << " | " << r.doit_dit_status
+           << " | " << r.stack_spills_est
+           << " | " << std::setprecision(3) << r.dudect_max_abs_t
+           << " (" << (r.dudect_pass ? "PASS" : "INCONC") << ")"
+           << " | " << ((kat_ok && r.verified_kat_and_parity) ? "PASS" : "FAIL") << " |\n";
+    };
+    write_nist_md_row(nist.ascon_p12, nist.kat.ascon_p12_nist_kat_ok && nist.kat.ascon_p12_lane_parity_ok);
+    write_nist_md_row(nist.keccak_f1600, nist.kat.keccak_f1600_fips202_kat_ok && nist.kat.sha3_256_empty_kat_ok && nist.kat.keccak_f1600_lane_parity_ok);
+
     md << "\n## Honest Notes & Integrity\n";
     md << "- `*` denotes `maxsat_optimal: true` proven by Option [2] `Rc2MaxSatEngine`.\n";
     md << "- Honest proof labels: `UNSAT_PROVEN` is emitted **only** when both `drat_proof_verified` and `lrat_proof_verified` are true; `EXHAUSTIVE_PER_LANE` denotes exhaustive `256 x 64` independent byte-lane verification; `DIFFERENTIAL` denotes bounded sampled verification.\n";
-    md << "- **DOIT/DIT Scope:** The disassembly auditor (`objdump` / `llvm-objdump` / `otool -tV`) audits the emitted kernel's instruction subset against the TCHES-2025 DOIT/DIT contract (flagging variable-latency integer division and Zen-4 direct-to-memory compress/expand traps). It does **not** claim kernel-mode x86 `IA32_UARCH_MISC_CTL` MSR control from userland. On ARM64, emitted headers provide an RAII `ScopedDitGuard` gated by runtime `FEAT_DIT` detection.\n";
-    md << "- All 9/9 native kernels run live interleaved Welch's t-test `dudect` (fixed class A vs random class B, zero outlier cropping, strict threshold `|t| < 4.5`) directly on the compiled native binary (`PASS_NO_STATISTICAL_LEAK` vs `INCONCLUSIVE_JITTER_OR_LEAK`).\n";
-    md << "- Custom external kernels can be analyzed end-to-end with `--ir examples/custom_keccak_chi3.ir` (E-Graph -> RC2 MaxSAT -> `VPTERNLOGQ` -> Octal CT/Zen-4 gate -> certified DRAT/LRAT miter).\n";
-    md << "- SHA-256 digests for every emitted header (`results/best_*.hpp`) and proof certificate (`results/proofs/*.drat`, `*.lrat`) are recorded in `results/SHA256SUMS.txt`.\n";
+    md << "- **Independent `drat-trim` Verification:** Matching standard DIMACS `.cnf` files are exported alongside every `.drat` proof in `results/proofs/` and verified by CI using Marijn Heule's independent `drat-trim` checker (`s VERIFIED`).\n";
+    md << "- **DOIT/DIT Scope:** The disassembly auditor (`objdump` / `llvm-objdump` / `otool -tV`) audits the emitted kernel's instruction subset against the TCHES-2025 DOIT/DIT contract (flagging variable-latency integer division and Zen-4 direct-to-memory compress/expand traps) and reports `stack_spills_est`.\n";
+    md << "- All native kernels run live interleaved Welch's t-test `dudect` (fixed class A vs random class B, zero outlier cropping, strict threshold `|t| < 4.5`) directly on the compiled native binary (`PASS_NO_STATISTICAL_LEAK` vs `INCONCLUSIVE_JITTER_OR_LEAK`).\n";
+    md << "- Custom external kernels can be analyzed end-to-end with `--ir examples/custom_keccak_chi3.ir` OR directly from straight-line C99/C++20 with `--c-file examples/keccak_chi.c`.\n";
+    md << "- SHA-256 digests for every emitted header (`results/best_*.hpp`) and proof artifact (`results/proofs/*.cnf`, `*.drat`, `*.lrat`) are recorded in `results/SHA256SUMS.txt`.\n";
     md << "- Zen-4 `alignas(128)` dual-cacheline padding is enabled on per-thread search accumulators (`1T == 2T == 8T` bit-exact).\n";
     md << "- Disassembly audit confirms **0** `vpcompressw` / `vpcompressd` instructions across all compiled benchmark binaries.\n";
 
@@ -573,7 +604,8 @@ void print_bundle_summary(const KernelRunBundle& b) {
             std::cout << "  Disasm Audit       : tool=" << b.native_bench.disasm_tool
                       << " | ref=" << b.native_bench.ref_insn_count
                       << " synth=" << b.native_bench.synth_insn_count
-                      << " insns | opcode=" << b.native_bench.key_simd_opcode
+                      << " insns | spills=" << b.native_bench.stack_spills_est
+                      << " | opcode=" << b.native_bench.key_simd_opcode
                       << " | doit_dit=" << b.native_bench.doit_dit_subset_clean
                       << " | trap_clean=" << (b.native_bench.objdump_zen4_trap_clean ? "PASS" : "FAIL") << "\n";
             if (!b.native_bench.flagged_insns.empty()) {
@@ -699,13 +731,13 @@ KernelRunBundle run_single_kernel(
 }
 
 bool run_self_audit(const CpuCapabilities& caps, const HostProfile& profile, const CliOptions& opts, bool write_json) {
-    std::cout << "\n=== Rudra-Superopt v1.3.0 Self-Audit & Determinism Check (1T == 2T == 8T) ===\n";
+    std::cout << "\n=== Rudra-Superopt v2.0.0 Self-Audit & Determinism Check (1T == 2T == 8T) ===\n";
     bool all_ok = true;
     const auto kernels = list_builtin_kernels();
 
     JsonWriter jw(true);
     jw.begin_object();
-    jw.kv_string("engine", "Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)");
+    jw.kv_string("engine", "Rudra-Superopt v2.0.0 (Hostile-PhD-Proof Full-Primitive + C-Frontend + drat-trim)");
     jw.kv_uint("seed", opts.seed);
     jw.kv_uint("iterations", opts.iters);
     jw.key("host_profile");
@@ -785,17 +817,20 @@ bool run_full_suite(const CpuCapabilities& caps, const HostProfile& profile, con
               << " (" << ascon_proof.states_or_clauses << " clauses)\n";
 
     std::vector<std::string> sha_manifest;
+    if (!chi_tm.cnf_path.empty()) sha_manifest.push_back(chi_tm.cnf_path);
     if (!chi_tm.drat_path.empty()) sha_manifest.push_back(chi_tm.drat_path);
     if (!chi_tm.lrat_path.empty()) sha_manifest.push_back(chi_tm.lrat_path);
+    if (!xor3_tm.cnf_path.empty()) sha_manifest.push_back(xor3_tm.cnf_path);
     if (!xor3_tm.drat_path.empty()) sha_manifest.push_back(xor3_tm.drat_path);
     if (!xor3_tm.lrat_path.empty()) sha_manifest.push_back(xor3_tm.lrat_path);
+    if (!ascon_proof.cnf_path.empty()) sha_manifest.push_back(ascon_proof.cnf_path);
     if (!ascon_proof.drat_path.empty()) sha_manifest.push_back(ascon_proof.drat_path);
     if (!ascon_proof.lrat_path.empty()) sha_manifest.push_back(ascon_proof.lrat_path);
 
     const auto kernels = list_builtin_kernels();
     JsonWriter jw(true);
     jw.begin_object();
-    jw.kv_string("engine", "Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)");
+    jw.kv_string("engine", "Rudra-Superopt v2.0.0 (Hostile-PhD-Proof Full-Primitive + C-Frontend + drat-trim)");
     jw.kv_uint("seed", opts.seed);
     jw.kv_uint("iterations", opts.iters);
     jw.kv_uint("threads", opts.threads);
@@ -864,6 +899,7 @@ bool run_full_suite(const CpuCapabilities& caps, const HostProfile& profile, con
         print_bundle_summary(b);
         write_kernel_json_object(jw, b, caps);
         sha_manifest.push_back(b.header_path);
+        if (!b.proof.cnf_path.empty()) sha_manifest.push_back(b.proof.cnf_path);
         if (!b.proof.drat_path.empty()) sha_manifest.push_back(b.proof.drat_path);
         if (!b.proof.lrat_path.empty()) sha_manifest.push_back(b.proof.lrat_path);
         if (!b.search.ct_report.passed || !b.emitted_ct.passed ||
@@ -934,7 +970,8 @@ bool run_full_suite(const CpuCapabilities& caps, const HostProfile& profile, con
                 std::cout << "  Disasm Audit       : tool=" << vr.disasm_tool
                           << " | ref=" << vr.ref_insn_count
                           << " synth=" << vr.synth_insn_count
-                          << " insns | opcode=" << vr.key_simd_opcode
+                          << " insns | spills=" << vr.stack_spills_est
+                          << " | opcode=" << vr.key_simd_opcode
                           << " | doit_dit=" << vr.doit_dit_subset_clean
                           << " | trap_clean=" << (vr.objdump_zen4_trap_clean ? "PASS" : "FAIL") << "\n";
                 if (!vr.flagged_insns.empty()) {
@@ -986,7 +1023,36 @@ bool run_full_suite(const CpuCapabilities& caps, const HostProfile& profile, con
         all_proven_safe = false;
     }
 
-    // Write SHA256SUMS.txt covering all emitted headers and DRAT/LRAT proof certificates.
+    // 4. Run Full Production NIST Primitives Suite (ASCON-p12 + Keccak-f[1600]).
+    const FullNistBenchReport nist = run_full_nist_suite(caps, opts.pin_core, true, "results");
+    {
+        std::string nerr;
+        if (!write_full_nist_report_json(nist, "results/full_nist_report.json", nerr)) {
+            std::cerr << "[NIST REPORT WARN] " << nerr << "\n";
+        }
+    }
+    if (!nist.ascon_p12.emitted_header_path.empty()) sha_manifest.push_back(nist.ascon_p12.emitted_header_path);
+    if (!nist.keccak_f1600.emitted_header_path.empty()) sha_manifest.push_back(nist.keccak_f1600.emitted_header_path);
+    std::cout << "\n=== Full Production NIST Primitives (Official KATs + Cycles/Byte) ===\n";
+    auto print_nist_line = [](const FullNistPrimitiveReport& r, bool kat_ok) {
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  " << r.kernel_name << " (" << r.standard_ref << "): "
+                  << "ref=" << r.ref_cyc_per_perm << " synth=" << r.synth_cyc_per_perm
+                  << " cyc/perm (" << std::setprecision(3) << r.speedup << "x) | cpb="
+                  << std::setprecision(2) << r.synth_cpb
+                  << " | kat=" << ((kat_ok && r.verified_kat_and_parity) ? "PASS" : "FAIL")
+                  << " | doit_dit=" << r.doit_dit_status
+                  << " | spills=" << r.stack_spills_est
+                  << " | dudect=" << std::setprecision(3) << r.dudect_max_abs_t
+                  << " (" << r.dudect_verdict << ")\n";
+    };
+    print_nist_line(nist.ascon_p12, nist.kat.ascon_p12_nist_kat_ok && nist.kat.ascon_p12_lane_parity_ok);
+    print_nist_line(nist.keccak_f1600, nist.kat.keccak_f1600_fips202_kat_ok && nist.kat.sha3_256_empty_kat_ok && nist.kat.keccak_f1600_lane_parity_ok);
+    if (!nist.kat.ascon_p12_nist_kat_ok || !nist.kat.keccak_f1600_fips202_kat_ok || !nist.kat.sha3_256_empty_kat_ok) {
+        all_proven_safe = false;
+    }
+
+    // Write SHA256SUMS.txt covering all emitted headers and CNF/DRAT/LRAT proof artifacts.
     const std::string sha_path = "results/SHA256SUMS.txt";
     write_sha256sums_file(sha_path, sha_manifest);
     jw.kv_string("sha256sums_path", sha_path);
@@ -998,6 +1064,11 @@ bool run_full_suite(const CpuCapabilities& caps, const HostProfile& profile, con
         write_native_bench_json(jw, vec_reports[0]);
     }
 
+    jw.kv_string("full_nist_report_path", "results/full_nist_report.json");
+    jw.kv_bool("full_nist_kats_ok",
+               nist.kat.ascon_p12_nist_kat_ok &&
+               nist.kat.keccak_f1600_fips202_kat_ok &&
+               nist.kat.sha3_256_empty_kat_ok);
     jw.kv_bool("all_gates_passed", all_proven_safe);
     jw.end_object();
 
@@ -1008,7 +1079,7 @@ bool run_full_suite(const CpuCapabilities& caps, const HostProfile& profile, con
 
     if (!opts.export_md_path.empty()) {
         write_benchmarks_markdown(
-            opts.export_md_path, caps, profile, opts, chi_tm, xor3_tm, ascon_proof, bundles, vec_reports, ann);
+            opts.export_md_path, caps, profile, opts, chi_tm, xor3_tm, ascon_proof, bundles, vec_reports, ann, nist);
         std::cout << "Exported Markdown table to " << opts.export_md_path << "\n";
     }
     return all_proven_safe;
@@ -1025,28 +1096,22 @@ bool parse_u64(const char* s, uint64_t& out) {
     return true;
 }
 
-bool run_custom_ir_pipeline(
-    const std::string& ir_path,
+bool run_program_frontend_pipeline(
+    const Program& orig,
+    const std::string& input_mode,
+    const std::string& input_path,
     const CliOptions& opts,
     const CpuCapabilities& caps,
     const HostProfile* profile = nullptr) {
-    const IrParseResult parsed = parse_ir_file(ir_path);
-    if (!parsed.ok) {
-        std::cerr << "[IR ERROR]";
-        if (parsed.line > 0U) std::cerr << " line " << parsed.line;
-        std::cerr << ": " << parsed.error << "\n";
-        return false;
-    }
-
-    const Program& orig = parsed.program;
     const CtGateReport ct_in = CtGate::verify_ir(orig);
     if (!ct_in.passed) {
-        std::cerr << "[CT GATE ERROR] Custom IR '" << orig.name << "' rejected by constant-time/Zen-4 gate.\n";
+        std::cerr << "[CT GATE ERROR] Custom kernel '" << orig.name << "' rejected by constant-time/Zen-4 gate.\n";
         return false;
     }
 
     const EGraphResult eg = EGraph::optimize(orig, 6U, profile);
-    const Program& best = eg.program;
+    const ScheduleResult sched = schedule_program_critical_path(eg.program, profile);
+    const Program& best = sched.program;
     const ProgramStats st_base = orig.compute_stats();
     const ProgramStats st_best = best.compute_stats();
 
@@ -1115,9 +1180,10 @@ bool run_custom_ir_pipeline(
 
     JsonWriter jw(true);
     jw.begin_object();
-    jw.kv_string("engine", "Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)");
-    jw.kv_string("mode", "custom_ir");
-    jw.kv_string("ir_path", ir_path);
+    jw.kv_string("engine", "Rudra-Superopt v2.0.0 (Hostile-PhD-Proof Full-Primitive + C-Frontend + drat-trim)");
+    jw.kv_string("mode", input_mode);
+    jw.kv_string("input_path", input_path);
+    jw.kv_string("ir_path", input_path);
     jw.kv_string("kernel", orig.name);
     jw.kv_uint("bit_width", orig.bit_width);
     jw.kv_uint("num_inputs", orig.num_inputs);
@@ -1140,6 +1206,16 @@ bool run_custom_ir_pipeline(
     jw.kv_uint("best_live_ops", st_best.live_nodes);
     jw.kv_uint("baseline_critical_path", st_base.critical_path_latency);
     jw.kv_uint("best_critical_path", st_best.critical_path_latency);
+    jw.end_object();
+
+    jw.key("schedule");
+    jw.begin_object();
+    jw.kv_uint("peak_live_before", sched.stats.peak_live_before);
+    jw.kv_uint("peak_live_after", sched.stats.peak_live_after);
+    jw.kv_uint("critical_path_before", sched.stats.critical_path_before);
+    jw.kv_uint("critical_path_after", sched.stats.critical_path_after);
+    jw.kv_uint("nodes_reordered", sched.stats.nodes_reordered);
+    jw.kv_bool("topologically_valid", sched.stats.topologically_valid);
     jw.end_object();
 
     jw.key("maxsat");
@@ -1210,10 +1286,13 @@ bool run_custom_ir_pipeline(
     jw.end_object();
     jw.write_to_file(report_path);
 
-    std::cout << "\n=== Custom IR Pipeline: " << orig.name << " (" << ir_path << ") ===\n";
+    std::cout << "\n=== Frontend Pipeline [" << input_mode << "]: " << orig.name << " (" << input_path << ") ===\n";
     std::cout << "  E-Graph Saturation : " << eg.stats.rewrites_applied << " rewrites, live ops "
               << st_base.live_nodes << " -> " << st_best.live_nodes
               << " (cost " << eg.stats.extracted_cost_before << " -> " << eg.stats.extracted_cost_after << ")\n";
+    std::cout << "  Critical-Path Sched: peak_live " << sched.stats.peak_live_before << " -> " << sched.stats.peak_live_after
+              << ", cp " << sched.stats.critical_path_before << " -> " << sched.stats.critical_path_after
+              << " (reordered=" << sched.stats.nodes_reordered << ")\n";
     std::cout << "  MaxSAT Exact       : greedy=" << maxsat.greedy_cost
               << " exact=" << maxsat.maxsat_exact_cost
               << " (optimal=" << (maxsat.maxsat_optimal ? "YES" : "NO") << ")\n";
@@ -1237,16 +1316,46 @@ bool run_custom_ir_pipeline(
     return ok;
 }
 
+bool run_custom_ir_pipeline(
+    const std::string& ir_path,
+    const CliOptions& opts,
+    const CpuCapabilities& caps,
+    const HostProfile* profile = nullptr) {
+    const IrParseResult parsed = parse_ir_file(ir_path);
+    if (!parsed.ok) {
+        std::cerr << "[IR ERROR]";
+        if (parsed.line > 0U) std::cerr << " line " << parsed.line;
+        std::cerr << ": " << parsed.error << "\n";
+        return false;
+    }
+    return run_program_frontend_pipeline(parsed.program, "custom_ir", ir_path, opts, caps, profile);
+}
+
+bool run_c_file_pipeline(
+    const std::string& c_path,
+    const CliOptions& opts,
+    const CpuCapabilities& caps,
+    const HostProfile* profile = nullptr) {
+    const CFrontendResult parsed = parse_c_function_file(c_path);
+    if (!parsed.ok) {
+        std::cerr << "[C-FRONTEND ERROR] " << parsed.error_message << "\n";
+        return false;
+    }
+    return run_program_frontend_pipeline(parsed.program, "c_frontend", c_path, opts, caps, profile);
+}
+
 bool parse_args(int argc, char** argv, CliOptions& opts) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg(argv[i]);
         if (arg == "--bench") opts.bench_suite = true;
         else if (arg == "--bench-ann") opts.bench_ann = true;
+        else if (arg == "--bench-full-nist") opts.bench_full_nist = true;
         else if (arg == "--audit") opts.run_audit = true;
         else if (arg == "--cpu") opts.show_cpu = true;
         else if (arg == "--calibrate") opts.calibrate = true;
         else if (arg == "--kernel" && i + 1 < argc) opts.kernel_name = argv[++i];
         else if (arg == "--ir" && i + 1 < argc) opts.ir_path = argv[++i];
+        else if (arg == "--c-file" && i + 1 < argc) opts.c_file_path = argv[++i];
         else if (arg == "--profile" && i + 1 < argc) opts.profile_path = argv[++i];
         else if (arg == "--iters" && i + 1 < argc) {
             uint64_t v = 0; if (!parse_u64(argv[++i], v)) return false;
@@ -1264,7 +1373,7 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
         else if (arg == "--export-bench-md" && i + 1 < argc) opts.export_md_path = argv[++i];
         else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: rudra_superopt [--calibrate] [--profile <path>] [--bench] [--bench-ann] "
-                      << "[--kernel <name>] [--ir <file.ir>] [--iters <N>] "
+                      << "[--bench-full-nist] [--kernel <name>] [--ir <file.ir>] [--c-file <file.c>] [--iters <N>] "
                       << "[--threads <T>] [--seed <S>] [--pin <core>] [--json <path>] "
                       << "[--export-bench-md <path>] [--audit] [--cpu]\n";
             std::exit(0);
@@ -1280,9 +1389,9 @@ void run_interactive(const CpuCapabilities& caps) {
     CliOptions default_opts;
     const HostProfile canon_profile = canonical_host_profile(caps);
     while (true) {
-        std::cout << "\n===============================================================\n"
-                  << "  Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)\n"
-                  << "===============================================================\n"
+        std::cout << "\n====================================================================\n"
+                  << "  Rudra-Superopt v2.0.0 (Full-Primitive + C-Frontend + drat-trim)\n"
+                  << "====================================================================\n"
                   << "  [1] Inspect CPU SIMD Capabilities\n"
                   << "  [2] Run SCEP-Vector on hqc_gf28_mul_const\n"
                   << "  [3] Run SCEP-Vector on keccak_chi_row64\n"
@@ -1402,6 +1511,39 @@ int main(int argc, char** argv) {
         return (ann.exact_match_simd_vs_scalar && ann.exact_match_omp_vs_scalar && ann.aligned_64_ok) ? 0 : 2;
     }
 
+    if (opts.bench_full_nist) {
+        const FullNistBenchReport nist = run_full_nist_suite(caps, opts.pin_core, true, "results");
+        const std::string p = opts.json_path.empty() ? "results/full_nist_report.json" : opts.json_path;
+        std::string err;
+        if (!write_full_nist_report_json(nist, p, err)) {
+            std::cerr << "[NIST REPORT ERROR] " << err << "\n";
+            return 1;
+        }
+        std::cout << "\n=== Full Production NIST Primitives (Official KATs + Cycles/Byte) ===\n";
+        auto print_row = [](const FullNistPrimitiveReport& r, bool kat_ok) {
+            std::cout << std::fixed << std::setprecision(2)
+                      << "  " << r.kernel_name << " (" << r.standard_ref << "): "
+                      << "ref=" << r.ref_cyc_per_perm << " synth=" << r.synth_cyc_per_perm
+                      << " cyc/perm (" << std::setprecision(3) << r.speedup << "x) | cpb="
+                      << std::setprecision(2) << r.synth_cpb
+                      << " | kat=" << ((kat_ok && r.verified_kat_and_parity) ? "PASS" : "FAIL")
+                      << " | doit_dit=" << r.doit_dit_status
+                      << " | spills=" << r.stack_spills_est
+                      << " | dudect=" << std::setprecision(3) << r.dudect_max_abs_t
+                      << " (" << r.dudect_verdict << ")\n";
+        };
+        print_row(nist.ascon_p12, nist.kat.ascon_p12_nist_kat_ok && nist.kat.ascon_p12_lane_parity_ok);
+        print_row(nist.keccak_f1600, nist.kat.keccak_f1600_fips202_kat_ok && nist.kat.sha3_256_empty_kat_ok && nist.kat.keccak_f1600_lane_parity_ok);
+        std::cout << "  SHA3-256(\"\") : " << nist.kat.sha3_256_empty_hex
+                  << " (" << (nist.kat.sha3_256_empty_kat_ok ? "MATCH" : "MISMATCH") << ")\n";
+        std::cout << "  Saved JSON   : " << p << "\n";
+        return (nist.kat.ascon_p12_nist_kat_ok &&
+                nist.kat.keccak_f1600_fips202_kat_ok &&
+                nist.kat.sha3_256_empty_kat_ok &&
+                nist.ascon_p12.doit_dit_status != "FAIL" &&
+                nist.keccak_f1600.doit_dit_status != "FAIL") ? 0 : 2;
+    }
+
     if (opts.bench_suite) {
         if (!profile_loaded) {
             active_profile = calibrate_host_profile(caps);
@@ -1414,6 +1556,11 @@ int main(int argc, char** argv) {
         }
         const bool ok = run_full_suite(caps, active_profile, opts);
         return ok ? 0 : 2;
+    }
+
+    if (!opts.c_file_path.empty()) {
+        const bool ok = run_c_file_pipeline(opts.c_file_path, opts, caps, &active_profile);
+        return ok ? 0 : 1;
     }
 
     if (!opts.ir_path.empty()) {

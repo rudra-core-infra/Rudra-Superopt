@@ -71,11 +71,42 @@ std::string sha256_file_hex(const std::string& path) {
     return hasher.hexdigest();
 }
 
+bool write_dimacs_cnf_file(const CnfFormula& cnf, const std::string& path) {
+    if (path.empty()) return false;
+    const std::filesystem::path cp(path);
+    if (cp.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(cp.parent_path(), ec);
+    }
+    std::ofstream ofs(path, std::ios::out | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    ofs << "p cnf " << cnf.num_vars << " " << cnf.clauses.size() << "\n";
+    for (const auto& cl : cnf.clauses) {
+        for (std::size_t i = 0; i < cl.size(); ++i) {
+            if (i > 0U) ofs << ' ';
+            ofs << cl[i];
+        }
+        if (!cl.empty()) ofs << ' ';
+        ofs << "0\n";
+    }
+    ofs.flush();
+    return ofs.good();
+}
+
+static std::string derive_cnf_path_from_drat(const std::string& drat_path) {
+    if (drat_path.empty()) return "";
+    if (drat_path.size() > 5U && drat_path.compare(drat_path.size() - 5U, 5U, ".drat") == 0) {
+        return drat_path.substr(0U, drat_path.size() - 5U) + ".cnf";
+    }
+    return drat_path + ".cnf";
+}
+
 SatSolveResult solve_cnf_certified(
     const CnfFormula& cnf,
     double time_limit_sec,
     const std::string& export_drat_path,
-    const std::string& export_lrat_path) {
+    const std::string& export_lrat_path,
+    const std::string& export_cnf_path) {
     SatSolveResult res;
     const int32_t nvars = cnf.num_vars;
     if (nvars <= 0) {
@@ -92,6 +123,13 @@ SatSolveResult solve_cnf_certified(
         res.status = SatStatus::SAT;
         res.cert_status = "SAT_PROVEN";
         return res;
+    }
+
+    const std::string eff_cnf_path = !export_cnf_path.empty()
+        ? export_cnf_path
+        : derive_cnf_path_from_drat(export_drat_path);
+    if (!eff_cnf_path.empty()) {
+        (void)write_dimacs_cnf_file(cnf, eff_cnf_path);
     }
 
     if (!export_drat_path.empty()) {
@@ -668,6 +706,7 @@ ProofResult prove_equivalence(
     const Program ref_dce = ref.compact_dce();
     const Program syn_dce = synth.compact_dce();
     const bool emit_files = (!proof_label.empty() && !proof_dir.empty());
+    const std::string cnf_p = emit_files ? (proof_dir + "/" + proof_label + ".cnf") : "";
     const std::string drat_p = emit_files ? (proof_dir + "/" + proof_label + ".drat") : "";
     const std::string lrat_p = emit_files ? (proof_dir + "/" + proof_label + ".lrat") : "";
 
@@ -722,7 +761,7 @@ ProofResult prove_equivalence(
             cnf.add_clause(std::move(diff_lits));
         }
 
-        const SatSolveResult sres = solve_cnf_certified(cnf, 10.0, drat_p, lrat_p);
+        const SatSolveResult sres = solve_cnf_certified(cnf, 10.0, drat_p, lrat_p, cnf_p);
         pr.states_or_clauses = static_cast<uint64_t>(cnf.clauses.size());
         pr.sat_decisions = sres.decisions;
         pr.sat_conflicts = sres.conflicts;
@@ -732,6 +771,7 @@ ProofResult prove_equivalence(
         pr.lrat_proof_verified = sres.lrat_proof_verified;
         pr.drat_steps = sres.drat_steps;
         pr.lrat_steps = sres.lrat_steps;
+        pr.cnf_path = (emit_files && sres.drat_proof_verified) ? cnf_p : "";
         pr.drat_path = (emit_files && sres.drat_proof_verified) ? drat_p : "";
         pr.lrat_path = (emit_files && sres.lrat_proof_verified) ? lrat_p : "";
         pr.cnf_sha256 = sres.cnf_sha256;

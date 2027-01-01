@@ -1,4 +1,4 @@
-name: Rudra-Superopt v1.3.0 CI
+name: Rudra-Superopt v2.0.0 CI
 
 on:
   push:
@@ -38,7 +38,7 @@ jobs:
 
       - name: Install toolchain dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y g++ make python3 binutils
+        run: sudo apt-get update && sudo apt-get install -y g++ make python3 binutils git gcc
 
       - name: Build native target
         run: make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" all
@@ -75,11 +75,13 @@ jobs:
           print("[PASS] Full benchmark suite & ANN recall@10=1.0 OK")
           PY
 
-      - name: Smoke test custom IR examples & DRAT/LRAT certificates
+      - name: Smoke test custom IR and C-subset examples & DRAT/LRAT certificates
         if: matrix.full_suite
         run: |
           ./build/rudra_superopt --ir examples/custom_keccak_chi3.ir
           ./build/rudra_superopt --ir examples/custom_xor3_mix.ir
+          ./build/rudra_superopt --c-file examples/keccak_chi.c
+          ./build/rudra_superopt --c-file examples/ascon_sbox_step.c
           python3 - <<'PY'
           import json, pathlib
           for name, expected_imm in [("custom_keccak_chi3", "0xD2"), ("custom_xor3_mix", "0x96")]:
@@ -88,8 +90,40 @@ jobs:
               assert any(m["imm8"] == expected_imm and m["cert_status"] == "UNSAT_PROVEN" for m in rep["ternlog_matches"])
               assert rep["formal_proof"]["drat_proof_verified"] is True
               assert rep["formal_proof"]["lrat_proof_verified"] is True
-          print("[PASS] Custom IR JSON + DRAT/LRAT certificates validated")
+          for name in ["keccak_chi_row", "ascon_sbox_step"]:
+              rep = json.loads(pathlib.Path(f"results/{name}_report.json").read_text())
+              assert rep["all_gates_passed"] is True, f"{name} failed gates"
+              assert any(m["imm8"] == "0xD2" and m["cert_status"] == "UNSAT_PROVEN" for m in rep["ternlog_matches"])
+          print("[PASS] Custom IR + C-subset JSON + DRAT/LRAT certificates validated")
           PY
+
+      - name: Run full NIST primitives suite (--bench-full-nist)
+        if: matrix.full_suite
+        run: |
+          ./build/rudra_superopt --bench-full-nist
+          python3 - <<'PY'
+          import json
+          d = json.load(open("results/full_nist_report.json"))
+          assert d["kats"]["ascon_p12_nist_kat_ok"] is True
+          assert d["kats"]["keccak_f1600_fips202_kat_ok"] is True
+          assert d["kats"]["sha3_256_empty_kat_ok"] is True
+          print("[PASS] Full NIST primitives KATs & benchmarks OK")
+          PY
+
+      - name: Verify every DIMACS CNF/DRAT pair with independent drat-trim (Linux x86_64)
+        if: matrix.name == 'linux-x86_64'
+        run: |
+          git clone --depth 1 https://github.com/marijnheule/drat-trim.git /tmp/drat-trim
+          make -C /tmp/drat-trim
+          count=0
+          for drat in results/proofs/*.drat; do
+            cnf="${drat%.drat}.cnf"
+            test -f "$cnf"
+            out=$(/tmp/drat-trim/drat-trim "$cnf" "$drat")
+            echo "$out" | grep -q "s VERIFIED"
+            count=$((count + 1))
+          done
+          echo "[PASS] drat-trim independently verified $count CNF/DRAT proof pairs"
 
       - name: Verify SHA256SUMS.txt (Linux x86_64)
         if: matrix.name == 'linux-x86_64'

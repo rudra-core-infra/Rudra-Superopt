@@ -2,6 +2,21 @@
 
 All notable changes to **Rudra-Superopt** are documented in this file.
 
+## [2.0.0] — 2027-01-01 (`Hostile-PhD-Proof Full-Primitive + C-Frontend + External drat-trim Edition`)
+- **Pillar 1 — Full Production NIST Primitives + Official KAT Verification + Cycles/Byte (`--bench-full-nist`):**
+  - Added `include/rudra/full_nist_bench.hpp` and `src/full_nist_bench.cpp` benchmarking full **12-round ASCON-p12 (NIST SP 800-232 Table 12)** and full **24-round Keccak-f[1600] (FIPS 202 / SHA3-256)** — scalar C++20 reference vs batched 8-way AVX-512 `VPTERNLOGQ` (`0xD2`/`0x96`) / ARM64 `FEAT_SHA3` (`vbcaxq_u64`/`veor3q_u64`) / portable fallback.
+  - Verifies official NIST SP 800-232 Table 12 state, canonical FIPS 202 Keccak-f[1600] all-zero KAT, `SHA3-256("")` digest, and 8-lane parity. Emits standalone `results/best_ascon_p12_vec8.hpp` and `results/best_keccak_f1600_vec8.hpp` (including `ScopedDitGuard`), exports `results/full_nist_report.json` and Markdown table with `cpb`, `doit_dit`, `stack_spills_est`, and live un-cropped `dudect`.
+- **Pillar 2 — Zero-Trust Independent `drat-trim` Proof Export & CI Verification:**
+  - Exports standard DIMACS `.cnf` files alongside every `.drat` proof in `results/proofs/` and records all `.cnf` digests in `results/SHA256SUMS.txt`.
+  - Updated `.github/workflows/ci.yml` (`linux-x86_64`) to build Marijn Heule's `drat-trim` and independently verify every `.cnf`/`.drat` pair (`s VERIFIED`).
+- **Pillar 3 — Direct C-Subset Function Frontend (`--c-file <path.c>`):**
+  - Added `include/rudra/c_frontend.hpp` and `src/c_frontend.cpp` recursive-descent parser for straight-line CT C99/C++20 bitwise functions (full operator precedence, `rotl64`/`rotr64`, comments, strict rejection of control flow, division/mod/mul, indexing, ternaries, and undefined variables).
+  - Added `examples/keccak_chi.c` and `examples/ascon_sbox_step.c` wired into CI.
+- **Pillar 4 — `SLOTHY`-Inspired Constant-Time Critical-Path Scheduler + Disassembly Spill Audit:**
+  - Added `include/rudra/scheduler.hpp` and `src/scheduler.cpp` deterministic critical-path list scheduler using host-calibrated latencies while guaranteeing topological validity and exact functional equivalence.
+  - Added `stack_spills_est` reporting to the disassembly auditor (`objdump` / `llvm-objdump` / `otool -tV`) across CLI, JSON, and `BENCHMARKS.md`.
+- Preserved both cross-platform CI fixes (`[[maybe_unused]]` on `build_native_bench_source` and outlined plain `static void ..._body` SIMD micro-probes with explicit `target(...)` attributes). Kept `include/rudra_verify/` 100% untouched.
+
 ## [1.3.0] — 2026-12-31 (`Self-Calibrating Cross-ISA + DOIT/DIT Hardware-Contract Edition`)
 - **Pillar 1 — Live Host Self-Calibration (`--calibrate` & `--profile <path>`):**
   - Added `include/rudra/host_profile.hpp` and `src/host_profile.cpp` with warmed odd-trial micro-probes measuring scalar ALU, SIMD bitwise, GPR↔SIMD crossing penalty, GFNI/GF28, popcnt, and AVX-512BW `vpcompressw`-to-memory stall ratio (strictly guarded to calibration probes; zero trap instructions in emitted kernels).

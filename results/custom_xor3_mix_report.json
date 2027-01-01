@@ -1,6 +1,7 @@
 {
-  "engine": "Rudra-Superopt v1.3.0 (Self-Calibrating Cross-ISA + DOIT/DIT)",
+  "engine": "Rudra-Superopt v2.0.0 (Hostile-PhD-Proof Full-Primitive + C-Frontend + drat-trim)",
   "mode": "custom_ir",
+  "input_path": "examples/custom_xor3_mix.ir",
   "ir_path": "examples/custom_xor3_mix.ir",
   "kernel": "custom_xor3_mix",
   "bit_width": 64,
@@ -20,6 +21,14 @@
     "best_live_ops": 2,
     "baseline_critical_path": 4,
     "best_critical_path": 2
+  },
+  "schedule": {
+    "peak_live_before": 4,
+    "peak_live_after": 4,
+    "critical_path_before": 2,
+    "critical_path_after": 2,
+    "nodes_reordered": 3,
+    "topologically_valid": true
   },
   "maxsat": {
     "maxsat_optimal": true,
@@ -64,17 +73,17 @@
   },
   "dudect": {
     "samples_per_class": 2048,
-    "mean_class_a_cycles": 140.443,
-    "mean_class_b_cycles": 147.17,
-    "t_statistic": -2.457,
-    "final_abs_t": 2.457,
-    "max_abs_t": 2.8732,
+    "mean_class_a_cycles": 32.514,
+    "mean_class_b_cycles": 34.863,
+    "t_statistic": -1.0347,
+    "final_abs_t": 1.0347,
+    "max_abs_t": 1.0347,
     "threshold": 4.5,
     "outlier_cropping_applied": false,
     "pass_no_leak": true,
     "verdict": "PASS_NO_STATISTICAL_LEAK"
   },
   "best_header_path": "results/best_custom_xor3_mix.hpp",
-  "header_sha256": "f57d8a849bf41caf9475f9f4c4f155fba9e9e20f900ea077a72a11581febbea5",
+  "header_sha256": "0d9d0f53b1dac3bdcdd74c2cca0582917275218b3b7b38785c859e9ab350418c",
   "all_gates_passed": true
 }

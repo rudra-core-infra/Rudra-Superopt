@@ -20,12 +20,12 @@
     "dit": false
   },
   "raw_ticks": {
-    "scalar_alu": 5.3945,
-    "simd_bitwise": 1.7985,
-    "gpr_simd_cross": 7.1787,
-    "gfni_or_gf28": 2.7607,
-    "popcnt_simd": 2.9736,
-    "vpcompressw_ratio": 10.193
+    "scalar_alu": 8.8359,
+    "simd_bitwise": 2.9596,
+    "gpr_simd_cross": 11.7666,
+    "gfni_or_gf28": 4.5029,
+    "popcnt_simd": 4.9277,
+    "vpcompressw_ratio": 47.7108
   },
   "weights": {
     "scalar_alu_cost": 2,

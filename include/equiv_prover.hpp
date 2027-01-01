@@ -42,6 +42,7 @@ struct ProofResult {
     bool lrat_proof_verified = false;
     uint64_t drat_steps = 0;
     uint64_t lrat_steps = 0;
+    std::string cnf_path;
     std::string drat_path;
     std::string lrat_path;
     std::string cnf_sha256;
@@ -116,12 +117,16 @@ struct SatSolveResult {
     std::string cert_status = "UNVERIFIED";
 };
 
+// Write standard DIMACS CNF (p cnf <vars> <clauses>, 1-indexed literals, 0-terminated).
+bool write_dimacs_cnf_file(const CnfFormula& cnf, const std::string& path);
+
 // Certified CDCL solver backed by rudra_verify_api.hpp (CDCL + DRAT + LRAT proof verification).
 SatSolveResult solve_cnf_certified(
     const CnfFormula& cnf,
     double time_limit_sec = 10.0,
     const std::string& export_drat_path = "",
-    const std::string& export_lrat_path = "");
+    const std::string& export_lrat_path = "",
+    const std::string& export_cnf_path = "");
 
 // Backward-compatible wrapper routing through certified CDCL solver.
 SatSolveResult solve_cnf_dpll(const CnfFormula& cnf, uint64_t decision_budget = 200000);

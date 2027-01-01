@@ -393,7 +393,8 @@ ProofResult verify_ternlog_sat_miter(
     const std::array<uint32_t, 3>& arg_nodes,
     uint8_t imm8,
     const std::string& export_drat_path,
-    const std::string& export_lrat_path) {
+    const std::string& export_lrat_path,
+    const std::string& export_cnf_path) {
     ProofResult res;
     res.method = "cdcl-drat-lrat-ternlog-miter";
 
@@ -420,7 +421,13 @@ ProofResult verify_ternlog_sat_miter(
     cnf.add_xor(diff, y_dag, y_tl);
     cnf.add_unit(diff);
 
-    const SatSolveResult sr = solve_cnf_certified(cnf, 5.0, export_drat_path, export_lrat_path);
+    std::string eff_cnf = export_cnf_path;
+    if (eff_cnf.empty() && export_drat_path.size() > 5U &&
+        export_drat_path.compare(export_drat_path.size() - 5U, 5U, ".drat") == 0) {
+        eff_cnf = export_drat_path.substr(0U, export_drat_path.size() - 5U) + ".cnf";
+    }
+
+    const SatSolveResult sr = solve_cnf_certified(cnf, 5.0, export_drat_path, export_lrat_path, eff_cnf);
     res.sat_vars = static_cast<uint64_t>(cnf.num_vars);
     res.states_or_clauses = static_cast<uint64_t>(cnf.clauses.size());
     res.sat_decisions = sr.decisions;
@@ -430,6 +437,7 @@ ProofResult verify_ternlog_sat_miter(
     res.lrat_proof_verified = sr.lrat_proof_verified;
     res.drat_steps = sr.drat_steps;
     res.lrat_steps = sr.lrat_steps;
+    res.cnf_path = (sr.drat_proof_verified ? eff_cnf : "");
     res.drat_path = (sr.drat_proof_verified ? export_drat_path : "");
     res.lrat_path = (sr.lrat_proof_verified ? export_lrat_path : "");
     res.cnf_sha256 = sr.cnf_sha256;
@@ -467,7 +475,8 @@ bool synthesize_ternlog_from_subdag(
     TernlogMatch& out,
     uint32_t min_ops_to_collapse,
     const std::string& export_drat_path,
-    const std::string& export_lrat_path) {
+    const std::string& export_lrat_path,
+    const std::string& export_cnf_path) {
     out = TernlogMatch{};
     if (root_id >= p.nodes.size()) return false;
 
@@ -542,7 +551,7 @@ bool synthesize_ternlog_from_subdag(
 
     // Step 2: Independently prove equivalence using the certified DRAT/LRAT CDCL SAT miter.
     const ProofResult pr = verify_ternlog_sat_miter(
-        p, root_id, args, imm8, export_drat_path, export_lrat_path);
+        p, root_id, args, imm8, export_drat_path, export_lrat_path, export_cnf_path);
     if (pr.verdict != EquivVerdict::PROVEN_EQUIV_SAT_UNSAT) {
         return false;
     }
@@ -560,6 +569,7 @@ bool synthesize_ternlog_from_subdag(
     out.drat_steps = pr.drat_steps;
     out.lrat_steps = pr.lrat_steps;
     out.cert_status = pr.cert_status;
+    out.cnf_path = pr.cnf_path;
     out.drat_path = pr.drat_path;
     out.lrat_path = pr.lrat_path;
     out.cnf_sha256 = pr.cnf_sha256;
@@ -589,7 +599,8 @@ std::vector<TernlogMatch> discover_all_ternlogs(
 bool synthesize_xor3_ternlog_auto(
     TernlogMatch& out,
     const std::string& export_drat_path,
-    const std::string& export_lrat_path) {
+    const std::string& export_lrat_path,
+    const std::string& export_cnf_path) {
     Program p;
     p.name = "xor3_probe";
     p.num_inputs = 3U;
@@ -602,13 +613,14 @@ bool synthesize_xor3_ternlog_auto(
     Node x2; x2.op = Op::XOR; x2.a = t; x2.b = c;
     const uint32_t r = p.add_node(x2);
     p.outputs = {r};
-    return synthesize_ternlog_from_subdag(p, r, 0U, out, 2U, export_drat_path, export_lrat_path);
+    return synthesize_ternlog_from_subdag(p, r, 0U, out, 2U, export_drat_path, export_lrat_path, export_cnf_path);
 }
 
 bool synthesize_keccak_chi_ternlog_auto(
     TernlogMatch& out,
     const std::string& export_drat_path,
-    const std::string& export_lrat_path) {
+    const std::string& export_lrat_path,
+    const std::string& export_cnf_path) {
     Program p;
     p.name = "keccak_chi_probe";
     p.num_inputs = 3U;
@@ -621,7 +633,7 @@ bool synthesize_keccak_chi_ternlog_auto(
     Node xo; xo.op = Op::XOR; xo.a = a; xo.b = t;
     const uint32_t r = p.add_node(xo);
     p.outputs = {r};
-    return synthesize_ternlog_from_subdag(p, r, 0U, out, 2U, export_drat_path, export_lrat_path);
+    return synthesize_ternlog_from_subdag(p, r, 0U, out, 2U, export_drat_path, export_lrat_path, export_cnf_path);
 }
 
 } // namespace rudra

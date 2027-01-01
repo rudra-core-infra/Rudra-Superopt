@@ -1,4 +1,4 @@
-# BENCHMARKS.md — Rudra-Superopt v1.3.0 (`Self-Calibrating Cross-ISA + DOIT/DIT`)
+# BENCHMARKS.md — Rudra-Superopt v2.0.0 (`Hostile-PhD-Proof Full-Primitive + C-Frontend + drat-trim`)
 
 > Research / Superoptimizer Engine — NOT FIPS-validated cryptographic software.
 
@@ -13,7 +13,7 @@
 ## Host Calibration Profile (`live_microprobe`)
 | Scalar ALU | SIMD Bitwise | GPR<->SIMD Cross | GFNI/GF28 | Popcnt SIMD | `vpcompressw` Trap | Raw Ratio |
 | ---: | ---: | ---: | ---: | ---: | --- | ---: |
-| 2 | 1 | 7 | 4 | 5 | DETECTED | 4.97x |
+| 2 | 1 | 7 | 4 | 5 | DETECTED | 4.12x |
 
 ## Automated `VPTERNLOGQ` Truth-Table Synthesis (Certified DRAT/LRAT)
 | Target Sub-DAG | Discovered `imm8` | 8/8 TT | Cert Status | DRAT Steps | LRAT Steps | Clauses |
@@ -26,15 +26,15 @@
 
 | Kernel | Ref Cyc | Synth Cyc | Speedup | Winner | Insns (ref->syn) | Key Opcode | MaxSAT (g->opt) | Cert / Proof | Scope | DRAT/LRAT | dudect | Disasm Tool | DOIT/DIT | Trap |
 | --- | ---: | ---: | ---: | --- | --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- |
-| `hqc_gf28_mul_const` | 17.225 | 8.401 | **2.050x** | `synth` | 34 -> 5 | `vgf2p8affineqb` | 20->4* | `EXHAUSTIVE` | `full_kernel` | exh | 1.756 (PASS) | `objdump` | PASS | PASS |
-| `keccak_chi_row64` | 9.946 | 8.517 | **1.168x** | `synth` | 28 -> 28 | `scalar/bmi` | 60->20* | `UNSAT_PROVEN` | `full_kernel` | 1/1 | 1.392 (PASS) | `objdump` | PASS | PASS |
-| `bit_permute_butterfly` | 18.140 | 18.120 | **1.001x** | `synth` | 33 -> 32 | `scalar/bmi` | 2619->52* | `UNSAT_PROVEN` | `full_kernel` | 1/1 | 1.842 (PASS) | `objdump` | PASS | PASS |
-| `hqc_gf28_vec64_mul` | 56.853 | 32.309 | **1.760x** | `synth` | 92 -> 5 | `vgf2p8affineqb` | - | `EXHAUSTIVE_PER_LANE` | `full_kernel` | exh-lane | 3.075 (PASS) | `objdump` | PASS | PASS |
-| `keccak_chi_vec8` | 29.216 | 29.156 | **1.002x** | `synth` | 93 -> 19 | `vpternlogq` | - | `SUBDAG_ONLY_UNSAT_PROVEN` | `subdag_only_chi_row` | subdag | 1.673 (PASS) | `objdump` | PASS | PASS |
-| `aes_sbox_gfni_vec64` | 573.519 | 31.124 | **18.427x** | `synth` | 186 -> 5 | `vgf2p8affineinvqb` | - | `EXHAUSTIVE_PER_LANE` | `full_kernel` | exh-lane | 1.962 (PASS) | `objdump` | PASS | PASS |
-| `hqc_gf28_rs_butterfly64` | 57.276 | 34.552 | **1.658x** | `synth` | 208 -> 9 | `vgf2p8affineqb+vpternlogq` | - | `SUBDAG_ONLY_UNSAT_PROVEN` | `subdag_only_xor3` | subdag | 1.782 (PASS) | `objdump` | PASS | PASS |
-| `qldpc_syndrome_parity_vec64` | 991.193 | 28.337 | **34.979x** | `synth` | 25 -> 9 | `vpopcntq` | - | `DIFFERENTIAL` | `full_kernel` | diff | 1.514 (PASS) | `objdump` | PASS | PASS |
-| `ascon_sbox_vec8` | 34.858 | 33.292 | **1.047x** | `synth` | 102 -> 25 | `vpternlogq` | - | `UNSAT_PROVEN` | `full_kernel` | 1/1 | 1.824 (PASS) | `objdump` | PASS | PASS |
+| `hqc_gf28_mul_const` | 16.002 | 7.618 | **2.100x** | `synth` | 34 -> 5 | `vgf2p8affineqb` | 20->4* | `EXHAUSTIVE` | `full_kernel` | exh | 1.783 (PASS) | `objdump` | PASS | PASS |
+| `keccak_chi_row64` | 8.288 | 7.086 | **1.170x** | `synth` | 28 -> 28 | `scalar/bmi` | 60->20* | `UNSAT_PROVEN` | `full_kernel` | 1/1 | 1.036 (PASS) | `objdump` | PASS | PASS |
+| `bit_permute_butterfly` | 17.357 | 17.357 | **1.000x** | `synth` | 33 -> 32 | `scalar/bmi` | 2619->52* | `UNSAT_PROVEN` | `full_kernel` | 1/1 | 1.485 (PASS) | `objdump` | PASS | PASS |
+| `hqc_gf28_vec64_mul` | 52.694 | 29.938 | **1.760x** | `synth` | 92 -> 5 | `vgf2p8affineqb` | - | `EXHAUSTIVE_PER_LANE` | `full_kernel` | exh-lane | 1.180 (PASS) | `objdump` | PASS | PASS |
+| `keccak_chi_vec8` | 27.757 | 27.597 | **1.006x** | `synth` | 93 -> 19 | `vpternlogq` | - | `SUBDAG_ONLY_UNSAT_PROVEN` | `subdag_only_chi_row` | subdag | 1.482 (PASS) | `objdump` | PASS | PASS |
+| `aes_sbox_gfni_vec64` | 529.076 | 29.939 | **17.672x** | `synth` | 186 -> 5 | `vgf2p8affineinvqb` | - | `EXHAUSTIVE_PER_LANE` | `full_kernel` | exh-lane | 2.806 (PASS) | `objdump` | PASS | PASS |
+| `hqc_gf28_rs_butterfly64` | 54.323 | 32.916 | **1.650x** | `synth` | 208 -> 9 | `vgf2p8affineqb+vpternlogq` | - | `SUBDAG_ONLY_UNSAT_PROVEN` | `subdag_only_xor3` | subdag | 1.645 (PASS) | `objdump` | PASS | PASS |
+| `qldpc_syndrome_parity_vec64` | 843.123 | 26.803 | **31.457x** | `synth` | 25 -> 9 | `vpopcntq` | - | `DIFFERENTIAL` | `full_kernel` | diff | 1.527 (PASS) | `objdump` | PASS | PASS |
+| `ascon_sbox_vec8` | 32.305 | 30.614 | **1.055x** | `synth` | 102 -> 25 | `vpternlogq` | - | `UNSAT_PROVEN` | `full_kernel` | 1/1 | 1.844 (PASS) | `objdump` | PASS | PASS |
 
 ## Baseline Transparency (`ref_baseline_desc`)
 
@@ -54,14 +54,22 @@
 
 | Archive States | Table Size | align64 | Backend | recall@10 | Scalar 1T QPS | SIMD 1T QPS | SIMD Speedup | Avg Query (us) | OpenMP QPS (4T) | OMP Speedup | VmRSS / VmHWM (MiB) |
 | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 50000 | 3.05 MiB | PASS | `avx512-vpopcntdq` | **1.0000** | 4382.53 | 6611.33 | **1.509x** | 151.26 | 17810.52 | **4.064x** | 12.28 / 12.28 |
+| 50000 | 3.05 MiB | PASS | `avx512-vpopcntdq` | **1.0000** | 4739.81 | 7198.35 | **1.519x** | 138.92 | 19984.77 | **4.216x** | 13.28 / 13.80 |
+
+## Full Production NIST Primitives (Official KATs + Cycles/Byte)
+
+| Primitive | Standard | Backend | Ref Cyc/Perm | Synth Cyc/Perm | Speedup | Synth `cpb` | DOIT/DIT | Spills | dudect | KAT |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |
+| `ascon_p12_vec8` | NIST SP 800-232 (Table 12) | `avx512f_vpternlogq_8way` | 147.25 | 22.00 | **6.693x** | **2.75** | PASS | 0 | 2.122 (PASS) | PASS |
+| `keccak_f1600_vec8` | FIPS 202 / SHA3-256 | `avx512f_vpternlogq_8way` | 1829.75 | 327.06 | **5.594x** | **2.40** | PASS | 122 | 2.450 (PASS) | PASS |
 
 ## Honest Notes & Integrity
 - `*` denotes `maxsat_optimal: true` proven by Option [2] `Rc2MaxSatEngine`.
 - Honest proof labels: `UNSAT_PROVEN` is emitted **only** when both `drat_proof_verified` and `lrat_proof_verified` are true; `EXHAUSTIVE_PER_LANE` denotes exhaustive `256 x 64` independent byte-lane verification; `DIFFERENTIAL` denotes bounded sampled verification.
-- **DOIT/DIT Scope:** The disassembly auditor (`objdump` / `llvm-objdump` / `otool -tV`) audits the emitted kernel's instruction subset against the TCHES-2025 DOIT/DIT contract (flagging variable-latency integer division and Zen-4 direct-to-memory compress/expand traps). It does **not** claim kernel-mode x86 `IA32_UARCH_MISC_CTL` MSR control from userland. On ARM64, emitted headers provide an RAII `ScopedDitGuard` gated by runtime `FEAT_DIT` detection.
-- All 9/9 native kernels run live interleaved Welch's t-test `dudect` (fixed class A vs random class B, zero outlier cropping, strict threshold `|t| < 4.5`) directly on the compiled native binary (`PASS_NO_STATISTICAL_LEAK` vs `INCONCLUSIVE_JITTER_OR_LEAK`).
-- Custom external kernels can be analyzed end-to-end with `--ir examples/custom_keccak_chi3.ir` (E-Graph -> RC2 MaxSAT -> `VPTERNLOGQ` -> Octal CT/Zen-4 gate -> certified DRAT/LRAT miter).
-- SHA-256 digests for every emitted header (`results/best_*.hpp`) and proof certificate (`results/proofs/*.drat`, `*.lrat`) are recorded in `results/SHA256SUMS.txt`.
+- **Independent `drat-trim` Verification:** Matching standard DIMACS `.cnf` files are exported alongside every `.drat` proof in `results/proofs/` and verified by CI using Marijn Heule's independent `drat-trim` checker (`s VERIFIED`).
+- **DOIT/DIT Scope:** The disassembly auditor (`objdump` / `llvm-objdump` / `otool -tV`) audits the emitted kernel's instruction subset against the TCHES-2025 DOIT/DIT contract (flagging variable-latency integer division and Zen-4 direct-to-memory compress/expand traps) and reports `stack_spills_est`.
+- All native kernels run live interleaved Welch's t-test `dudect` (fixed class A vs random class B, zero outlier cropping, strict threshold `|t| < 4.5`) directly on the compiled native binary (`PASS_NO_STATISTICAL_LEAK` vs `INCONCLUSIVE_JITTER_OR_LEAK`).
+- Custom external kernels can be analyzed end-to-end with `--ir examples/custom_keccak_chi3.ir` OR directly from straight-line C99/C++20 with `--c-file examples/keccak_chi.c`.
+- SHA-256 digests for every emitted header (`results/best_*.hpp`) and proof artifact (`results/proofs/*.cnf`, `*.drat`, `*.lrat`) are recorded in `results/SHA256SUMS.txt`.
 - Zen-4 `alignas(128)` dual-cacheline padding is enabled on per-thread search accumulators (`1T == 2T == 8T` bit-exact).
 - Disassembly audit confirms **0** `vpcompressw` / `vpcompressd` instructions across all compiled benchmark binaries.

@@ -222,6 +222,7 @@ DisasmAuditResult audit_disassembly_text(
     Sym cur = Sym::NONE;
     int64_t ref_c = 0;
     int64_t syn_c = 0;
+    int64_t spill_c = 0;
 
     bool saw_gfni_inv = false;
     bool saw_gfni = false;
@@ -237,6 +238,20 @@ DisasmAuditResult audit_disassembly_text(
         if (std::find(res.flagged_insns.begin(), res.flagged_insns.end(), mnem) == res.flagged_insns.end()) {
             res.flagged_insns.push_back(mnem);
         }
+    };
+
+    auto is_stack_spill_line = [is_arm64](const std::string& raw_line) noexcept -> bool {
+        const std::string low = to_lower_ascii(raw_line);
+        if (is_arm64) {
+            return low.find("[sp,") != std::string::npos ||
+                   low.find("[sp]") != std::string::npos ||
+                   low.find("[x29,") != std::string::npos ||
+                   low.find("[x29]") != std::string::npos;
+        }
+        return low.find("(%rsp") != std::string::npos ||
+               low.find("[rsp") != std::string::npos ||
+               low.find("(%rbp") != std::string::npos ||
+               low.find("[rbp") != std::string::npos;
     };
 
     while (std::getline(iss, line)) {
@@ -266,6 +281,9 @@ DisasmAuditResult audit_disassembly_text(
             ++ref_c;
         } else if (cur == Sym::SYNTH) {
             ++syn_c;
+            if (is_stack_spill_line(line)) {
+                ++spill_c;
+            }
             if (is_forbidden_doit_dit_mnemonic(mnem)) {
                 res.doit_dit_subset_clean = "FAIL";
                 record_flag(mnem);
@@ -284,6 +302,7 @@ DisasmAuditResult audit_disassembly_text(
 
     res.ref_insns = ref_c > 0 ? ref_c : -1;
     res.synth_insns = syn_c > 0 ? syn_c : -1;
+    res.stack_spills_est = syn_c > 0 ? spill_c : -1;
 
     std::vector<std::string> ops;
     if (saw_gfni_inv) ops.push_back("vgf2p8affineinvqb");
@@ -1243,6 +1262,7 @@ NativeBenchReport run_native_benchmark(
         rep.disasm_tool = oa.tool_name;
         rep.ref_insn_count = oa.ref_insns;
         rep.synth_insn_count = oa.synth_insns;
+        rep.stack_spills_est = oa.stack_spills_est;
         rep.key_simd_opcode = oa.key_simd_opcode;
         rep.objdump_zen4_trap_clean = oa.zen4_trap_clean;
         rep.doit_dit_subset_clean = oa.doit_dit_subset_clean;

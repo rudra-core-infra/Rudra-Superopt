@@ -9,7 +9,10 @@
 #include "maxsat_extractor.hpp"
 #include "native_bench.hpp"
 #include "program_vec_index.hpp"
+#include "rudra/c_frontend.hpp"
+#include "rudra/full_nist_bench.hpp"
 #include "rudra/host_profile.hpp"
+#include "rudra/scheduler.hpp"
 #include "rudra_verify/rudra_sat_apex_engine.hpp"
 #include "search_oracle.hpp"
 #include "ternlog_synth.hpp"
@@ -1318,6 +1321,175 @@ void test_v130_features() {
     }
 }
 
+void test_v200_features() {
+    const CpuCapabilities caps = detect_cpu_capabilities();
+
+    // 1. Official NIST SP 800-232 Ascon-p12 + FIPS 202 Keccak-f[1600] + SHA3-256("") KATs
+    {
+        const FullNistKatResult kr = verify_full_nist_kats(caps);
+        check(kr.ascon_p12_nist_kat_ok, "v2.0.0 ASCON-p12 must match official NIST SP 800-232 Table 12 KAT");
+        check(kr.ascon_p12_lane_parity_ok, "v2.0.0 ASCON-p12 8-lane SIMD must match scalar ref");
+        check(kr.keccak_f1600_fips202_kat_ok, "v2.0.0 Keccak-f[1600] all-zero state must match FIPS 202 KAT");
+        check(kr.keccak_f1600_lane_parity_ok, "v2.0.0 Keccak-f[1600] 8-lane SIMD must match scalar ref");
+        check(kr.sha3_256_empty_kat_ok, "v2.0.0 SHA3-256(\"\") must match official FIPS 202 digest");
+    }
+
+    // 2. Emitted standalone headers pass CT gate & include ARM64 ScopedDitGuard
+    {
+        const std::string ah = emit_ascon_p12_header();
+        const std::string kh = emit_keccak_f1600_header();
+        check(CtGate::verify_emitted_source(ah).passed, "v2.0.0 ASCON-p12 header must pass CT gate");
+        check(CtGate::verify_emitted_source(kh).passed, "v2.0.0 Keccak-f[1600] header must pass CT gate");
+        check(ah.find("ScopedDitGuard") != std::string::npos && kh.find("ScopedDitGuard") != std::string::npos,
+              "v2.0.0 NIST headers must include ARM64 ScopedDitGuard");
+    }
+
+    // 3. DIMACS .cnf + .drat export format integrity check
+    {
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+        char tmpl[] = "/tmp/rudra_cnf_XXXXXX";
+        char* dptr = mkdtemp(tmpl);
+        check(dptr != nullptr, "v2.0.0 mkdtemp for CNF/DRAT check");
+        const std::filesystem::path tmp(dptr);
+        const std::string cnf_p = (tmp / "chi.cnf").string();
+        const std::string drat_p = (tmp / "chi.drat").string();
+        const std::string lrat_p = (tmp / "chi.lrat").string();
+
+        TernlogMatch chi;
+        check(synthesize_keccak_chi_ternlog_auto(chi, drat_p, lrat_p, cnf_p),
+              "v2.0.0 chi ternlog with CNF/DRAT/LRAT export must succeed");
+        check(chi.cnf_path == cnf_p && std::filesystem::exists(cnf_p), "v2.0.0 DIMACS .cnf file must be written");
+        check(std::filesystem::exists(drat_p), "v2.0.0 .drat file must be written");
+
+        std::ifstream cfs(cnf_p);
+        std::string hdr, p_tok, cnf_tok;
+        int nvars = 0, nclauses = 0;
+        check(static_cast<bool>(cfs >> p_tok >> cnf_tok >> nvars >> nclauses), "v2.0.0 DIMACS header parse");
+        check(p_tok == "p" && cnf_tok == "cnf" && nvars > 0 && nclauses > 0, "v2.0.0 DIMACS header validity");
+        int seen_clauses = 0;
+        int lit = 0;
+        while (cfs >> lit) {
+            if (lit == 0) {
+                ++seen_clauses;
+            } else {
+                check(std::abs(lit) >= 1 && std::abs(lit) <= nvars, "v2.0.0 DIMACS literal in range");
+            }
+        }
+        check(seen_clauses == nclauses, "v2.0.0 DIMACS clause count must match header");
+
+        std::ifstream dfs(drat_p);
+        std::string drat_txt((std::istreambuf_iterator<char>(dfs)), std::istreambuf_iterator<char>());
+        check(drat_txt.size() >= 2U && drat_txt.find("0\n") != std::string::npos,
+              "v2.0.0 DRAT file must contain terminating 0\\n");
+
+        std::error_code rm_ec;
+        std::filesystem::remove_all(tmp, rm_ec);
+#endif
+    }
+
+    // 4. Direct C-subset frontend: valid files, precedence, parens, rotl64/rotr64, and strict rejections
+    {
+        const CFrontendResult r_chi = parse_c_function_file("examples/keccak_chi.c");
+        check(r_chi.ok, "v2.0.0 examples/keccak_chi.c must parse cleanly");
+        auto tls = discover_all_ternlogs(r_chi.program, 2U);
+        check(!tls.empty() && tls[0].imm8 == 0xD2U, "v2.0.0 keccak_chi.c must auto-discover 0xD2");
+
+        const CFrontendResult r_asc = parse_c_function_file("examples/ascon_sbox_step.c");
+        check(r_asc.ok, "v2.0.0 examples/ascon_sbox_step.c must parse cleanly");
+        check(r_asc.program.eval_vec({0xF0F0ULL, 0x0FF0ULL, 0xAAAAULL})[0] ==
+                  (0xF0F0ULL ^ ((~0x0FF0ULL) & 0xAAAAULL)),
+              "v2.0.0 ascon_sbox_step.c evaluation must match C semantics");
+
+        const char* prec_src =
+            "uint64_t prec(uint64_t a, uint64_t b, uint64_t c) {\n"
+            "  // precedence: ~ > + > << > & > ^ > |\n"
+            "  return a | b ^ c & (a + 1ULL) ^ rotl64(b, 7) ^ rotr64(c, 13);\n"
+            "}\n";
+        const CFrontendResult r_prec = parse_c_function_string(prec_src);
+        check(r_prec.ok, "v2.0.0 precedence + rotl64/rotr64 C function must parse");
+        const uint64_t a = 0x0123456789ABCDEFULL, b = 0xFEDCBA9876543210ULL, c = 0x55AA55AA11223344ULL;
+        const uint64_t expected = a | (b ^ (c & (a + 1ULL)) ^ rotl64(b, 7U) ^ rotr64(c, 13U));
+        check(r_prec.program.eval_vec({a, b, c})[0] == expected,
+              "v2.0.0 C frontend precedence and rotates must match C++ exactly");
+
+        const char* bad_c[] = {
+            "uint64_t f(uint64_t a) { if (a) return a; return 0; }",
+            "uint64_t f(uint64_t a) { while (a) { return a; } return 0; }",
+            "uint64_t f(uint64_t a) { for (uint64_t i = 0; i < 4; i++) return a; return 0; }",
+            "uint64_t f(uint64_t a, uint64_t b) { return a / b; }",
+            "uint64_t f(uint64_t a, uint64_t b) { return a % b; }",
+            "uint64_t f(uint64_t a, uint64_t b) { return a * b; }",
+            "uint64_t f(uint64_t a, uint64_t b) { return a ? b : 0; }",
+            "uint64_t f(uint64_t a) { return a[0]; }",
+            "uint64_t f(uint64_t a, uint64_t b) { return a && b; }",
+            "uint64_t f(uint64_t a, uint64_t b) { return a || b; }",
+            "uint64_t f(uint64_t a) { return undef_var; }",
+            "uint64_t f(uint64_t a) { uint64_t x = a; }",
+            "uint64_t f(uint64_t a, uint64_t b) { return a << b; }",
+            "uint64_t f(uint64_t a) { return a << 64; }",
+            "uint64_t f(uint64_t a) { /* unterminated return a; }"
+        };
+        for (const char* bc : bad_c) {
+            check(!parse_c_function_string(bc).ok, "v2.0.0 unsafe/malformed C function must be rejected");
+        }
+    }
+
+    // 5. Critical-path scheduler: exact equivalence over 1,000 random vectors
+    {
+        Program p;
+        p.name = "sched_test";
+        p.num_inputs = 4U;
+        p.bit_width = 64U;
+        const uint32_t i0 = p.add_input(0U);
+        const uint32_t i1 = p.add_input(1U);
+        const uint32_t i2 = p.add_input(2U);
+        const uint32_t i3 = p.add_input(3U);
+        Node n1; n1.op = Op::XOR; n1.a = i0; n1.b = i1;
+        const uint32_t t1 = p.add_node(n1);
+        Node n2; n2.op = Op::ROL; n2.a = i2; n2.imm = 13ULL;
+        const uint32_t t2 = p.add_node(n2);
+        Node n3; n3.op = Op::ADD; n3.a = t2; n3.b = i3;
+        const uint32_t t3 = p.add_node(n3);
+        Node n4; n4.op = Op::ANDNOT; n4.a = t1; n4.b = t3;
+        const uint32_t t4 = p.add_node(n4);
+        Node n5; n5.op = Op::ROR; n5.a = t4; n5.imm = 7ULL;
+        const uint32_t t5 = p.add_node(n5);
+        Node n6; n6.op = Op::XOR; n6.a = t5; n6.b = t1;
+        p.outputs = {p.add_node(n6)};
+
+        const HostProfile prof = canonical_host_profile(caps);
+        const ScheduleResult sr = schedule_program_critical_path(p, &prof);
+        check(sr.stats.topologically_valid, "v2.0.0 scheduler output must be topologically valid");
+        check(sr.stats.peak_live_after <= sr.stats.peak_live_before,
+              "v2.0.0 scheduler must not worsen peak live registers");
+
+        SplitMix64 rng(0x5C4ED2026ULL);
+        for (int s = 0; s < 1000; ++s) {
+            const std::vector<uint64_t> vec = {rng.next(), rng.next(), rng.next(), rng.next()};
+            check(p.eval_vec(vec)[0] == sr.program.eval_vec(vec)[0],
+                  "v2.0.0 scheduled program must match original across 1,000 vectors");
+        }
+    }
+
+    // 6. Disassembly stack spill estimation check
+    {
+        const std::string x86_spill =
+            "0000000000001000 <bench_synth_kernel>:\n"
+            "  1000: 48 89 44 24 08   mov %rax,0x8(%rsp)\n"
+            "  1005: 48 8b 44 24 10   mov 0x10(%rsp),%rax\n"
+            "  100a: c3               ret\n";
+        const DisasmAuditResult sx = audit_disassembly_text(x86_spill, "objdump", false);
+        check(sx.stack_spills_est == 2, "v2.0.0 x86-64 stack spill estimator must count (%rsp) accesses");
+
+        const std::string arm_spill =
+            "0000000000001000 <bench_synth_kernel>:\n"
+            "  1000: f90007e0   str x0, [sp, #8]\n"
+            "  1004: d65f03c0   ret\n";
+        const DisasmAuditResult sa = audit_disassembly_text(arm_spill, "llvm-objdump", true);
+        check(sa.stack_spills_est == 1, "v2.0.0 ARM64 stack spill estimator must count [sp, accesses");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1337,8 +1509,9 @@ int main() {
         test_batch1_fixes();
         test_batch2_fixes();
         test_v130_features();
+        test_v200_features();
         test_determinism_1t_2t_8t();
-        std::cout << "[PASS] All " << g_checks << " Rudra-Superopt v1.3.0 sanitizer checks succeeded.\n";
+        std::cout << "[PASS] All " << g_checks << " Rudra-Superopt v2.0.0 sanitizer checks succeeded.\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "[FAIL] " << ex.what() << "\n";
