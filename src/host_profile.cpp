@@ -102,112 +102,134 @@ double probe_scalar_alu(uint32_t trials, bool use_hw_timer) {
 
 #if RUDRA_PROFILE_X86_SIMD
 __attribute__((target("avx512f"), noinline))
+void probe_simd_bitwise_avx512_body() noexcept {
+    __m512i a = _mm512_set1_epi64(0x123456789ABCDEF0LL);
+    __m512i b = _mm512_set1_epi64(static_cast<long long>(0xFEDCBA9876543210ULL));
+    __m512i c = _mm512_set1_epi64(0x55AA55AA55AA55AALL);
+    for (uint32_t i = 0U; i < kProbeInnerIters; ++i) {
+        a = _mm512_ternarylogic_epi64(a, b, c, 0xD2);
+        b = _mm512_ternarylogic_epi64(b, c, a, 0xD2);
+        c = _mm512_ternarylogic_epi64(c, a, b, 0x96);
+        asm volatile("" : "+v"(a), "+v"(b), "+v"(c) : : "memory");
+    }
+    alignas(64) uint64_t sink[8]{};
+    _mm512_store_si512(reinterpret_cast<void*>(sink), _mm512_xor_si512(a, b));
+    do_not_optimize_u64(sink[0]);
+}
+
+__attribute__((noinline))
 double probe_simd_bitwise_avx512(uint32_t trials, bool use_hw_timer) {
-    const double total = run_odd_trials_median(trials, use_hw_timer, []() noexcept {
-        __m512i a = _mm512_set1_epi64(0x123456789ABCDEF0LL);
-        __m512i b = _mm512_set1_epi64(static_cast<long long>(0xFEDCBA9876543210ULL));
-        __m512i c = _mm512_set1_epi64(0x55AA55AA55AA55AALL);
-        for (uint32_t i = 0U; i < kProbeInnerIters; ++i) {
-            a = _mm512_ternarylogic_epi64(a, b, c, 0xD2);
-            b = _mm512_ternarylogic_epi64(b, c, a, 0xD2);
-            c = _mm512_ternarylogic_epi64(c, a, b, 0x96);
-            asm volatile("" : "+v"(a), "+v"(b), "+v"(c) : : "memory");
-        }
-        alignas(64) uint64_t sink[8]{};
-        _mm512_store_si512(reinterpret_cast<void*>(sink), _mm512_xor_si512(a, b));
-        do_not_optimize_u64(sink[0]);
-    });
+    const double total = run_odd_trials_median(trials, use_hw_timer, probe_simd_bitwise_avx512_body);
     return std::max(1.0, total / static_cast<double>(kProbeInnerIters));
 }
 
 __attribute__((target("avx2"), noinline))
+void probe_simd_bitwise_avx2_body() noexcept {
+    __m256i a = _mm256_set1_epi64x(0x123456789ABCDEF0LL);
+    __m256i b = _mm256_set1_epi64x(static_cast<long long>(0xFEDCBA9876543210ULL));
+    __m256i c = _mm256_set1_epi64x(0x55AA55AA55AA55AALL);
+    for (uint32_t i = 0U; i < kProbeInnerIters; ++i) {
+        a = _mm256_xor_si256(a, _mm256_andnot_si256(b, c));
+        b = _mm256_xor_si256(b, _mm256_andnot_si256(c, a));
+        c = _mm256_xor_si256(c, _mm256_xor_si256(a, b));
+        asm volatile("" : "+x"(a), "+x"(b), "+x"(c) : : "memory");
+    }
+    alignas(32) uint64_t sink[4]{};
+    _mm256_store_si256(reinterpret_cast<__m256i*>(sink), _mm256_xor_si256(a, b));
+    do_not_optimize_u64(sink[0]);
+}
+
+__attribute__((noinline))
 double probe_simd_bitwise_avx2(uint32_t trials, bool use_hw_timer) {
-    const double total = run_odd_trials_median(trials, use_hw_timer, []() noexcept {
-        __m256i a = _mm256_set1_epi64x(0x123456789ABCDEF0LL);
-        __m256i b = _mm256_set1_epi64x(static_cast<long long>(0xFEDCBA9876543210ULL));
-        __m256i c = _mm256_set1_epi64x(0x55AA55AA55AA55AALL);
-        for (uint32_t i = 0U; i < kProbeInnerIters; ++i) {
-            a = _mm256_xor_si256(a, _mm256_andnot_si256(b, c));
-            b = _mm256_xor_si256(b, _mm256_andnot_si256(c, a));
-            c = _mm256_xor_si256(c, _mm256_xor_si256(a, b));
-            asm volatile("" : "+x"(a), "+x"(b), "+x"(c) : : "memory");
-        }
-        alignas(32) uint64_t sink[4]{};
-        _mm256_store_si256(reinterpret_cast<__m256i*>(sink), _mm256_xor_si256(a, b));
-        do_not_optimize_u64(sink[0]);
-    });
+    const double total = run_odd_trials_median(trials, use_hw_timer, probe_simd_bitwise_avx2_body);
     return std::max(1.0, total / static_cast<double>(kProbeInnerIters));
 }
 
 __attribute__((target("sse2"), noinline))
+void probe_gpr_xmm_cross_sse2_body() noexcept {
+    uint64_t x = 0x5A5A5A5A5A5A5A5AULL;
+    const __m128i mask = _mm_set1_epi64x(static_cast<long long>(0xA5A5A5A5A5A5A5A5ULL));
+    for (uint32_t i = 0U; i < kProbeInnerIters; ++i) {
+        __m128i v = _mm_cvtsi64_si128(static_cast<long long>(x));
+        v = _mm_xor_si128(v, mask);
+        x = static_cast<uint64_t>(_mm_cvtsi128_si64(v));
+        x = clobber_u64(x + 1ULL);
+    }
+    do_not_optimize_u64(x);
+}
+
+__attribute__((noinline))
 double probe_gpr_xmm_cross_sse2(uint32_t trials, bool use_hw_timer) {
-    const double total = run_odd_trials_median(trials, use_hw_timer, []() noexcept {
-        uint64_t x = 0x5A5A5A5A5A5A5A5AULL;
-        const __m128i mask = _mm_set1_epi64x(static_cast<long long>(0xA5A5A5A5A5A5A5A5ULL));
-        for (uint32_t i = 0U; i < kProbeInnerIters; ++i) {
-            __m128i v = _mm_cvtsi64_si128(static_cast<long long>(x));
-            v = _mm_xor_si128(v, mask);
-            x = static_cast<uint64_t>(_mm_cvtsi128_si64(v));
-            x = clobber_u64(x + 1ULL);
-        }
-        do_not_optimize_u64(x);
-    });
+    const double total = run_odd_trials_median(trials, use_hw_timer, probe_gpr_xmm_cross_sse2_body);
     return std::max(1.0, total / static_cast<double>(kProbeInnerIters));
 }
 
 __attribute__((target("gfni,sse2"), noinline))
+void probe_gfni_sse2_body() noexcept {
+    static const uint64_t mat_hw = pack_gfni_matrix_hw(build_gf28_mul_matrix(0x53U));
+    __m128i x = _mm_set1_epi64x(0x0102030405060708LL);
+    const __m128i m = _mm_set1_epi64x(static_cast<long long>(mat_hw));
+    for (uint32_t i = 0U; i < kProbeInnerIters; ++i) {
+        x = _mm_gf2p8affine_epi64_epi8(x, m, 0x00);
+        asm volatile("" : "+x"(x) : : "memory");
+    }
+    do_not_optimize_u64(static_cast<uint64_t>(_mm_cvtsi128_si64(x)));
+}
+
+__attribute__((noinline))
 double probe_gfni_sse2(uint32_t trials, bool use_hw_timer) {
-    const uint64_t mat_hw = pack_gfni_matrix_hw(build_gf28_mul_matrix(0x53U));
-    const double total = run_odd_trials_median(trials, use_hw_timer, [mat_hw]() noexcept {
-        __m128i x = _mm_set1_epi64x(0x0102030405060708LL);
-        const __m128i m = _mm_set1_epi64x(static_cast<long long>(mat_hw));
-        for (uint32_t i = 0U; i < kProbeInnerIters; ++i) {
-            x = _mm_gf2p8affine_epi64_epi8(x, m, 0x00);
-            asm volatile("" : "+x"(x) : : "memory");
-        }
-        do_not_optimize_u64(static_cast<uint64_t>(_mm_cvtsi128_si64(x)));
-    });
+    const double total = run_odd_trials_median(trials, use_hw_timer, probe_gfni_sse2_body);
     return std::max(1.0, total / static_cast<double>(kProbeInnerIters));
 }
 
 __attribute__((target("avx512f,avx512vpopcntdq"), noinline))
+void probe_popcnt_avx512_body() noexcept {
+    __m512i x = _mm512_set1_epi64(static_cast<long long>(0xDEADBEEFCAFEBABEULL));
+    const __m512i k = _mm512_set1_epi64(0x13579BDF2468ACE0LL);
+    for (uint32_t i = 0U; i < kProbeInnerIters; ++i) {
+        x = _mm512_popcnt_epi64(_mm512_xor_si512(x, k));
+        asm volatile("" : "+v"(x) : : "memory");
+    }
+    alignas(64) uint64_t sink[8]{};
+    _mm512_store_si512(reinterpret_cast<void*>(sink), x);
+    do_not_optimize_u64(sink[0]);
+}
+
+__attribute__((noinline))
 double probe_popcnt_avx512(uint32_t trials, bool use_hw_timer) {
-    const double total = run_odd_trials_median(trials, use_hw_timer, []() noexcept {
-        __m512i x = _mm512_set1_epi64(static_cast<long long>(0xDEADBEEFCAFEBABEULL));
-        const __m512i k = _mm512_set1_epi64(0x13579BDF2468ACE0LL);
-        for (uint32_t i = 0U; i < kProbeInnerIters; ++i) {
-            x = _mm512_popcnt_epi64(_mm512_xor_si512(x, k));
-            asm volatile("" : "+v"(x) : : "memory");
-        }
-        alignas(64) uint64_t sink[8]{};
-        _mm512_store_si512(reinterpret_cast<void*>(sink), x);
-        do_not_optimize_u64(sink[0]);
-    });
+    const double total = run_odd_trials_median(trials, use_hw_timer, probe_popcnt_avx512_body);
     return std::max(1.0, total / static_cast<double>(kProbeInnerIters));
 }
 
-__attribute__((target("avx512f,avx512bw"), noinline))
-double probe_vpcompressw_stall_ratio(uint32_t trials, bool use_hw_timer) {
+__attribute__((target("avx512f,avx512bw,avx512vbmi2"), noinline))
+void probe_vpcompressw_base_body() noexcept {
+    alignas(64) uint16_t buf[32]{};
+    const __m512i src = _mm512_set1_epi16(0x1234);
+    constexpr uint32_t kStoreIters = 512U;
+    for (uint32_t i = 0U; i < kStoreIters; ++i) {
+        _mm512_store_si512(reinterpret_cast<void*>(buf), src);
+        asm volatile("" : : "m"(buf) : "memory");
+    }
+    do_not_optimize_u64(static_cast<uint64_t>(buf[0]));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vbmi2"), noinline))
+void probe_vpcompressw_comp_body() noexcept {
     alignas(64) uint16_t buf[32]{};
     const __m512i src = _mm512_set1_epi16(0x1234);
     const __mmask32 mask = 0x55555555U;
     constexpr uint32_t kStoreIters = 512U;
-
-    const double base_ticks = run_odd_trials_median(trials, use_hw_timer, [&]() noexcept {
-        for (uint32_t i = 0U; i < kStoreIters; ++i) {
-            _mm512_store_si512(reinterpret_cast<void*>(buf), src);
-            asm volatile("" : : "m"(buf) : "memory");
-        }
-    });
-
-    const double comp_ticks = run_odd_trials_median(trials, use_hw_timer, [&]() noexcept {
-        for (uint32_t i = 0U; i < kStoreIters; ++i) {
-            _mm512_mask_compressstoreu_epi16(reinterpret_cast<void*>(buf), mask, src);
-            asm volatile("" : : "m"(buf) : "memory");
-        }
-    });
-
+    for (uint32_t i = 0U; i < kStoreIters; ++i) {
+        _mm512_mask_compressstoreu_epi16(reinterpret_cast<void*>(buf), mask, src);
+        asm volatile("" : : "m"(buf) : "memory");
+    }
     do_not_optimize_u64(static_cast<uint64_t>(buf[0]));
+}
+
+__attribute__((noinline))
+double probe_vpcompressw_stall_ratio(uint32_t trials, bool use_hw_timer) {
+    const double base_ticks = run_odd_trials_median(trials, use_hw_timer, probe_vpcompressw_base_body);
+    const double comp_ticks = run_odd_trials_median(trials, use_hw_timer, probe_vpcompressw_comp_body);
     if (base_ticks <= 0.0) return 0.0;
     return comp_ticks / base_ticks;
 }
