@@ -42,3 +42,32 @@ Feed any straight-line bitwise/finite-field kernel using `kernel <name> <bit_wid
 
 ## Licensing
 Dual-licensed under **GNU AGPL-3.0-only** ([`LICENSE`](LICENSE)) or a **Commercial License** ([`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md)). Author: **Roshan Singh (`rudra-core-infra`)**. See [`CITATION.cff`](CITATION.cff), [`CHANGELOG.md`](CHANGELOG.md), [`results/BENCHMARKS.md`](results/BENCHMARKS.md), and [`FORENSIC_AUDIT.md`](FORENSIC_AUDIT.md).
+
+## v2.0.0 Apples-to-Apples 3-Silicon Receipts
+
+All numbers below come from live runs of the exact same `Rudra-Superopt v2.0.0` binary across three distinct hardware architectures (bare-metal AMD Zen 4 + GitHub Actions `ubuntu-latest` & `macos-15` CI run `53165209748`), with **1,805/1,805** ASan+UBSan+LSan checks, **13/13** DIMACS `.cnf`/`.drat` proofs independently verified (`s VERIFIED`) by [`marijnheule/drat-trim`](https://github.com/marijnheule/drat-trim), **15/15** standalone `-Werror` emitted headers, and **0** `/tmp` leaks.
+
+### 1. Live Host Self-Calibration (`--calibrate` -> `Rc2MaxSatEngine`)
+
+| Host Silicon | Arch / ISA | `scalar_alu` | `simd_bitwise` | `gpr_simd_cross` | `gfni_or_gf28` | `popcnt_simd` | Live `vpcompressw` Trap |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **AMD Ryzen 5 8600G** (Zen 4) | `x86_64` AVX-512F + GFNI | 2 | 3 | **9** | **4** | 4 | **YES (`47.71×`–`50.54×`)** |
+| **AMD EPYC 7763** (Zen 3 CI) | `x86_64` AVX2 (no AVX-512/GFNI) | 2 | 3 | **9** | **128** | 3 | NO |
+| **Apple M1** (`macos-15` CI) | `arm64` NEON + SHA3 + DIT | 2 | 3 | **6** | **17** | 8 | NO |
+
+### 2. Full Production NIST Primitives (Official KATs + Cycles/Byte)
+
+| Primitive (Standard) | Host Silicon | Ref (`-O3`) | Rudra-Superopt v2.0.0 | Speedup | Spills | KAT / DOIT-DIT / `dudect` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **ASCON-p12** (NIST SP 800-232 Table 12, 8-way) | AMD Ryzen 5 8600G (Zen 4) | `146.81 cyc/perm` | **`32.29 cyc/perm` (`4.04 cpb`)** | **4.547×** | **0** | PASS / PASS / `t=1.402` |
+| **Keccak-f[1600]** (FIPS 202 / SHA3-256, 8-way) | AMD Ryzen 5 8600G (Zen 4) | `2,109.75 cyc/perm` | **`1,393.36 cyc/perm` (`10.25 cpb`)** | **1.514×** | 108 | PASS (`SHA3-256("")` MATCH) / PASS / `t=1.181` |
+| **ASCON-p12** (NIST SP 800-232, 2-way NEON/SHA3) | Apple M1 (`macos-15` CI) | Apple Clang `-O3` | ARM64 NEON/SHA3 + `ScopedDitGuard` | **1.159×** | 54 | PASS / PASS / `t=2.455` |
+| **Keccak-f[1600]** (FIPS 202, 2-way NEON/SHA3) | Apple M1 (`macos-15` CI) | Apple Clang `-O3` | ARM64 NEON/SHA3 + `ScopedDitGuard` | 0.986× | 32 | PASS / PASS / `t=1.078` |
+| **ASCON-p12** (AVX2 fallback, no AVX-512) | AMD EPYC 7763 (Zen 3 CI) | `124.03 cyc/perm` | `125.56 cyc/perm` (`15.70 cpb`) | 0.988× | 10 | PASS / PASS / `t=1.595` |
+
+> **Measurement Transparency:** x86-64 `cpb` figures use hardware `RDTSCP` core cycles (rate = 8 B for Ascon-Hash256, 136 B for SHA3-256). On Apple Silicon, `cntvct_el0` is a 24 MHz fixed-frequency counter rather than core cycles, so relative wall-time speedup vs Apple Clang `-O3` is reported instead of `cpb`. Zero-Ego policy: when scalar `-O3` beats SIMD (e.g., single-row `keccak_chi_row64` at `0.857×`), Rudra honestly keeps `ref`.
+
+### 3. Direct C-Subset Frontend (`--c-file`) & External `drat-trim`
+
+- `examples/keccak_chi.c` & `examples/ascon_sbox_step.c` lower directly through E-Graph → Critical-Path Scheduler → Self-Calibrated RC2 MaxSAT → `VPTERNLOGQ` (`0xA6`) → DIMACS `.cnf`/`.drat` (**`13/13 s VERIFIED` via independent `marijnheule/drat-trim`**) → live `dudect` (`t=1.902` & `1.889` PASS).
+- Unsafe non-constant-time C (`if`, `while`, `for`, `switch`, `?:`, `/`, `%`, pointer dereference, array indexing, UB shifts) is strictly rejected at parse time (verified across 100× ASan+UBSan+LSan fuzzing with 0 crashes).
